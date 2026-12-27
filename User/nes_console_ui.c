@@ -669,31 +669,32 @@ static uint16_t dlg_load_dir_entries(const char *cur_dir, dlg_entry_t *entries)
 
 static void dlg_compute_geom(dlg_geom_t *g)
 {
-    uint16_t mx = (lcddev.width >= 700) ? 16U : 4U;
-    uint16_t my = (lcddev.height >= 400) ? 14U : 4U;
+    uint8_t  big = (lcddev.width >= 700U || lcddev.height >= 700U) ? 1U : 0U;
+    uint16_t mx  = (lcddev.width >= 700U) ? 16U : ((lcddev.width >= 480U) ? 10U : 4U);
+    uint16_t my  = (lcddev.height >= 700U) ? 20U : ((lcddev.height >= 400U) ? 14U : 4U);
 
-    g->x0     = mx;
-    g->y0     = my;
-    g->x1     = (uint16_t)(lcddev.width - 1U - mx);
-    g->y1     = (uint16_t)(lcddev.height - 1U - my);
-    g->fsize  = (lcddev.width >= 480) ? 16U : 12U;
-    g->hdr_h  = (lcddev.width >= 700) ? 38U : 28U;
-    g->path_h = (lcddev.width >= 700) ? 26U : 20U;
-    g->ftr_h  = (lcddev.width >= 700) ? 48U : 38U;
-    g->row_h  = (lcddev.width >= 700) ? 32U : 24U;
-    g->list_y = (uint16_t)(g->y0 + g->hdr_h + g->path_h);
+    g->x0       = mx;
+    g->y0       = my;
+    g->x1       = (uint16_t)(lcddev.width - 1U - mx);
+    g->y1       = (uint16_t)(lcddev.height - 1U - my);
+    g->fsize    = (lcddev.width >= 480U) ? 16U : 12U;
+    g->hdr_h    = big ? 38U : 28U;
+    g->path_h   = big ? 28U : 20U;
+    g->ftr_h    = big ? 50U : 38U;
+    g->row_h    = big ? 34U : 24U;
+    g->list_y   = (uint16_t)(g->y0 + g->hdr_h + g->path_h);
     g->rows_vis = (uint16_t)((g->y1 - g->list_y - g->ftr_h + 1U) / g->row_h);
     if (g->rows_vis == 0) g->rows_vis = 1;
-    g->close_x0 = (uint16_t)(g->x1 - ((lcddev.width >= 700) ? 84U : 56U));
+    g->close_x0 = (uint16_t)(g->x1 - ((lcddev.width >= 480U) ? 74U : 56U));
 }
 
 static void dlg_draw_chrome(const dlg_geom_t *g, const char *cur_dir, uint16_t item_cnt)
 {
-    static const char *const btns_en[6] = { "UP..", "DRIVE", "PG-", "PG+", "TO-FLS", "OPEN" };
-    /* GBK: 上级, 切盘, 上页, 下页, 拷入FLS, 打开 */
+    static const char *const btns_en[6] = { "UP..", "DRV", "PG-", "PG+", "TOFLS", "OPEN" };
+    /* GBK: 上级, 切盘, 上页, 下页, 拷FLS, 打开 */
     static const char *const btns_zh[6] = {
         "\xC9\xCF\xBC\xB6", "\xC7\xD0\xC5\xCC", "\xC9\xCF\xD2\xB3",
-        "\xCF\xC2\xD2\xB3", "\xBF\xBD\xC8\xEB" "FLS", "\xB4\xF2\xBF\xAA"
+        "\xCF\xC2\xD2\xB3", "\xBF\xBD" "FLS", "\xB4\xF2\xBF\xAA"
     };
     char path_bar[MAX_PATH_LEN + 24];
     uint16_t dw    = (uint16_t)(g->x1 - g->x0 + 1U);
@@ -1103,12 +1104,12 @@ static void ui_open_file_dialog(const ui_layout_t *ly)
  * ========================================================================================= */
 static void ui_compute_layout(ui_layout_t *ly)
 {
-    if (lcddev.width >= 700)        /* 800x480 4.3" NT35510 / 7" SSD1963 Capacitive Landscape */
+    if (lcddev.width >= 700 || lcddev.height >= 700) /* 480x800 Portrait or 800x480 Landscape */
     {
-        ly->hdr_h     = 38;
+        ly->hdr_h     = 42;
         ly->sta_h     = 28;
-        ly->ftr_h     = 52;
-        ly->row_h     = 32;
+        ly->ftr_h     = 54;
+        ly->row_h     = 36;
         ly->fsize     = 16;
         ly->hdr_fsize = 24;
     }
@@ -1174,28 +1175,27 @@ static void ui_draw_status_strip(const ui_layout_t *ly)
         else                          usb_str = "TOUCH";
     }
 
-    if (lcddev.width >= 700)
+    if (lcddev.width >= 480)
     {
         char fls_info[24];
         const char *aud_str = (g_audio_codec_type == AUDIO_CODEC_WM8978) ? "WM8978"
                             : ((g_audio_codec_type == AUDIO_CODEC_ES8388) ? "ES8388" : "NO-AUD");
         if (g_nes_flash_mounted)
         {
-            snprintf(fls_info, sizeof(fls_info), "FLS:%luKB", (unsigned long)g_nes_flash_free_kb);
+            snprintf(fls_info, sizeof(fls_info), "FLS:%luK", (unsigned long)g_nes_flash_free_kb);
         }
         else
         {
             snprintf(fls_info, sizeof(fls_info), "FLS:--");
         }
-        snprintf(buf, sizeof(buf), "%s  SD:%s  %s  %s  %s:%u/30  ROM:%u (%04X)",
+        snprintf(buf, sizeof(buf), "%s SD:%s %s %s %s:%u ROM:%u",
                  flt_str,
                  g_nes_sd_mounted ? "OK" : "--",
                  fls_info,
                  usb_str,
                  aud_str,
                  (unsigned)es8388set.mvol,
-                 (unsigned)s_rom_count,
-                 (unsigned)lcddev.id);
+                 (unsigned)s_rom_count);
     }
     else
     {
@@ -1234,8 +1234,8 @@ static void ui_draw_footer_buttons(const ui_layout_t *ly)
     }
     else
     {
-        fls_btn_en = "TO-FLS";
-        fls_btn_zh = "\xBF\xBD\xC8\xEB" "FLS";
+        fls_btn_en = "TOFLS";
+        fls_btn_zh = "\xBF\xBD" "FLS";
         fls_btn_bg = COL_BTN_FLASH;
     }
 
@@ -1356,7 +1356,9 @@ static void ui_draw_rom_list(const ui_layout_t *ly)
 
 static void ui_draw_full_screen(const ui_layout_t *ly)
 {
-    const char *title = "STM32F407 FC/NES CONSOLE (SD + SPI FLASH)";
+    const char *title = (lcddev.width >= 700)
+                      ? "STM32F407 FC/NES CONSOLE (SD + SPI FLASH)"
+                      : "STM32F407 FC/NES CONSOLE";
     uint16_t title_w  = (uint16_t)(strlen(title) * (ly->hdr_fsize / 2U));
     uint16_t title_x  = (lcddev.width > title_w) ? (uint16_t)((lcddev.width - title_w) / 2U) : 6U;
 

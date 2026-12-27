@@ -69,7 +69,7 @@ int main(void)
     key_init();
     beep_init();
     lcd_init();
-    lcd_display_dir(1);                     /* Landscape Handheld Mode (800x480 on 4.3"/7" CTP) */
+    lcd_display_dir(0);                     /* Native 480x800 Portrait Mode (eliminates TN eye parallax & orthogonal tearing) */
     sram_init();
     at24cxx_init();
     norflash_init();
@@ -158,7 +158,7 @@ int main(void)
         g_nes_font_avail = 0;
     }
 
-    /* Initialize Touchscreen AFTER lcd_display_dir(1) so CTP maps to 800x480 landscape */
+    /* Initialize Touchscreen AFTER lcd_display_dir(0) so CTP maps to 480x800 portrait */
     tp_dev.init();
     if (key_scan(1) == KEY0_PRES && (tp_dev.touchtype & 0x80U) == 0)
     {
@@ -184,7 +184,7 @@ int main(void)
 
     printf("\r\n========================================\r\n");
     printf(" STM32F407 Pure NES Console Ready!\r\n");
-    printf(" LCD ID: 0x%04X (%ux%u Landscape) | Touch:%s | Audio:%s\r\n",
+    printf(" LCD ID: 0x%04X (%ux%u Portrait) | Touch:%s | Audio:%s\r\n",
            lcddev.id, lcddev.width, lcddev.height,
            (tp_dev.touchtype & 0x80U) ? "CTP" : "RTP",
            (g_audio_codec_type == AUDIO_CODEC_WM8978) ? "WM8978G"

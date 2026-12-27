@@ -157,23 +157,24 @@ static uint8_t nes_tpad_fast_poll(void)
 #define VBTN_EXIT       (1U << 12)
 #define VBTN_DMODE      (1U << 13)
 
-/* Console grip theme RGB565 colors */
-#define VPAD_COL_GRIP_BG    0x10A3  /* Dark slate handheld shell */
-#define VPAD_COL_DIVIDER    0x39E7  /* Viewport bezel border */
-#define VPAD_COL_DPAD_IDLE  0x2965  /* Matte dark D-Pad body */
-#define VPAD_COL_DPAD_ACT   0x05FF  /* Neon cyan when pressed */
-#define VPAD_COL_DPAD_BDR   0x5AEB  /* D-Pad outline */
-#define VPAD_COL_BTN_IDLE   0x2124  /* Utility pill button fill */
-#define VPAD_COL_BTN_BDR    0x632C  /* Utility pill button border */
-#define VPAD_COL_A_IDLE     0x9003  /* Classic FC crimson A button */
-#define VPAD_COL_A_ACT      0xF986  /* Bright lit crimson A */
-#define VPAD_COL_B_IDLE     0x8980  /* Warm FC amber-red B button */
-#define VPAD_COL_B_ACT      0xFD20  /* Bright lit amber-gold B */
-#define VPAD_COL_TURBO_IDLE 0x1A68  /* Deep steel-blue Turbo button */
-#define VPAD_COL_TURBO_ACT  0x07E0  /* Bright green active Turbo */
-#define VPAD_COL_AB_IDLE    0x4108  /* Purple-slate A+B combo button */
-#define VPAD_COL_AB_ACT     0xFFE0  /* Bright gold active A+B */
-#define VPAD_COL_EXIT_IDLE  0x4802  /* Subtle maroon EXIT button */
+/* Eye-comfort low-glare matte console grip theme (RGB565) */
+#define VPAD_COL_GRIP_BG    0x1082  /* Warm low-glare dark charcoal deck */
+#define VPAD_COL_DIVIDER    0x3186  /* Soft non-dazzling bezel line */
+#define VPAD_COL_DPAD_IDLE  0x2124  /* Matte dark D-Pad body */
+#define VPAD_COL_DPAD_ACT   0x055B  /* Soft cyan highlight when pressed */
+#define VPAD_COL_DPAD_BDR   0x4A69  /* Muted steel D-Pad outline */
+#define VPAD_COL_BTN_IDLE   0x18E3  /* Utility pill button fill */
+#define VPAD_COL_BTN_BDR    0x4A69  /* Utility pill button border */
+#define VPAD_COL_A_IDLE     0x7802  /* Matte FC crimson A button */
+#define VPAD_COL_A_ACT      0xD8E4  /* Lit crimson A (non-glare) */
+#define VPAD_COL_B_IDLE     0x7140  /* Matte FC warm amber B button */
+#define VPAD_COL_B_ACT      0xE4C0  /* Lit warm gold B */
+#define VPAD_COL_TURBO_IDLE 0x19E6  /* Deep muted steel-blue Turbo button */
+#define VPAD_COL_TURBO_ACT  0x0660  /* Soft emerald active Turbo */
+#define VPAD_COL_AB_IDLE    0x30C6  /* Muted plum-slate A+B combo button */
+#define VPAD_COL_AB_ACT     0xDF00  /* Soft gold active A+B */
+#define VPAD_COL_EXIT_IDLE  0x4001  /* Subtle dark maroon EXIT button */
+#define VPAD_COL_TEXT_SOFT  0xDEFB  /* Warm off-white label (avoids harsh pure-white glare) */
 
 typedef struct
 {
@@ -183,8 +184,10 @@ typedef struct
 typedef struct
 {
     uint8_t  enabled;
-    uint16_t left_w;        /* Left grip width */
-    uint16_t right_x;       /* Right grip start X */
+    uint8_t  portrait_deck; /* 1: Bottom 480x300 GameBoy deck (Portrait), 0: Left/Right side grips (Landscape) */
+    uint16_t deck_y;        /* Top Y of bottom controller deck in Portrait mode */
+    uint16_t left_w;        /* Left grip/zone width */
+    uint16_t right_x;       /* Right grip/zone start X */
     int16_t  dpad_cx;       /* 8-way D-Pad center X */
     int16_t  dpad_cy;       /* 8-way D-Pad center Y */
     int16_t  dpad_arm;      /* Half-thickness of cross arm */
@@ -258,13 +261,13 @@ static void vpad_draw_box_btn(const vrect_t *r, const char *label, uint16_t bg, 
 static void vpad_draw_dpad_corner_marks(void)
 {
     /* Draw or erase subtle outer-corner diagonal pocket guides when 8-Way vs 4-Way changes */
-    uint16_t col = s_dpad_4way ? VPAD_COL_GRIP_BG : 0x4A69U;
+    uint16_t col = s_dpad_4way ? VPAD_COL_GRIP_BG : 0x4228U;
     int16_t  cx  = s_vp.dpad_cx;
     int16_t  cy  = s_vp.dpad_cy;
     int16_t  in  = (int16_t)(s_vp.dpad_arm + 12);
     int16_t  out = (int16_t)(s_vp.dpad_arm + 26);
 
-    if (!s_vp.enabled || s_vp.left_w < 150U) return;
+    if (!s_vp.enabled || s_vp.dpad_arm < 24) return;
 
     /* Top-Left corner pocket */
     lcd_draw_line((uint16_t)(cx - out), (uint16_t)(cy - out), (uint16_t)(cx - in),  (uint16_t)(cy - out), col);
@@ -320,8 +323,8 @@ static void vpad_draw_vol_btn(uint8_t active)
 static void vpad_draw_dpad_arm(uint16_t dir_bit, uint8_t active)
 {
     uint16_t bg  = active ? VPAD_COL_DPAD_ACT : VPAD_COL_DPAD_IDLE;
-    uint16_t bdr = active ? WHITE : VPAD_COL_DPAD_BDR;
-    uint16_t fg  = active ? BLACK : WHITE;
+    uint16_t bdr = active ? VPAD_COL_TEXT_SOFT : VPAD_COL_DPAD_BDR;
+    uint16_t fg  = active ? BLACK : VPAD_COL_TEXT_SOFT;
     int16_t  cx  = s_vp.dpad_cx;
     int16_t  cy  = s_vp.dpad_cy;
     int16_t  a   = s_vp.dpad_arm;
@@ -390,39 +393,39 @@ static void vpad_draw_single_control(uint16_t bit, uint8_t active)
         case VBTN_A:
             vpad_draw_round_btn(&s_vp.rc_a, "A",
                                 active ? VPAD_COL_A_ACT : VPAD_COL_A_IDLE,
-                                active ? WHITE : 0xFBAE, WHITE, (s_vp.left_w >= 120U) ? 24 : 16);
+                                active ? VPAD_COL_TEXT_SOFT : 0xB308, VPAD_COL_TEXT_SOFT, (s_vp.left_w >= 120U) ? 24 : 16);
             break;
         case VBTN_B:
             vpad_draw_round_btn(&s_vp.rc_b, "B",
                                 active ? VPAD_COL_B_ACT : VPAD_COL_B_IDLE,
-                                active ? WHITE : 0xFE60, active ? BLACK : WHITE, (s_vp.left_w >= 120U) ? 24 : 16);
+                                active ? VPAD_COL_TEXT_SOFT : 0xB460, active ? BLACK : VPAD_COL_TEXT_SOFT, (s_vp.left_w >= 120U) ? 24 : 16);
             break;
         case VBTN_TA:
             vpad_draw_box_btn(&s_vp.rc_ta, "TA",
                               active ? VPAD_COL_TURBO_ACT : VPAD_COL_TURBO_IDLE,
-                              active ? WHITE : 0x4C9F, active ? BLACK : 0x07FF, s_vp.fsize);
+                              active ? VPAD_COL_TEXT_SOFT : 0x3B92, active ? BLACK : 0x76DF, s_vp.fsize);
             break;
         case VBTN_TB:
             vpad_draw_box_btn(&s_vp.rc_tb, "TB",
                               active ? VPAD_COL_TURBO_ACT : VPAD_COL_TURBO_IDLE,
-                              active ? WHITE : 0x4C9F, active ? BLACK : 0x07FF, s_vp.fsize);
+                              active ? VPAD_COL_TEXT_SOFT : 0x3B92, active ? BLACK : 0x76DF, s_vp.fsize);
             break;
         case VBTN_AB:
-            vpad_draw_box_btn(&s_vp.rc_ab, "A+B",
+            vpad_draw_box_btn(&s_vp.rc_ab, "A + B",
                               active ? VPAD_COL_AB_ACT : VPAD_COL_AB_IDLE,
-                              active ? WHITE : 0x9CD3, active ? BLACK : 0xFFE0, s_vp.fsize);
+                              active ? VPAD_COL_TEXT_SOFT : 0x6B4D, active ? BLACK : 0xDF00, s_vp.fsize);
             break;
         case VBTN_SELECT:
-            vpad_draw_box_btn(&s_vp.rc_select, (s_vp.left_w >= 100U) ? "SELECT" : "SEL",
+            vpad_draw_box_btn(&s_vp.rc_select, (s_vp.rc_select.x1 - s_vp.rc_select.x0 >= 76U) ? "SELECT" : "SEL",
                               active ? VPAD_COL_DPAD_ACT : VPAD_COL_BTN_IDLE,
-                              active ? WHITE : VPAD_COL_BTN_BDR,
-                              active ? BLACK : WHITE, s_vp.fsize);
+                              active ? VPAD_COL_TEXT_SOFT : VPAD_COL_BTN_BDR,
+                              active ? BLACK : VPAD_COL_TEXT_SOFT, s_vp.fsize);
             break;
         case VBTN_START:
-            vpad_draw_box_btn(&s_vp.rc_start, (s_vp.left_w >= 100U) ? "START" : "STA",
+            vpad_draw_box_btn(&s_vp.rc_start, (s_vp.rc_start.x1 - s_vp.rc_start.x0 >= 76U) ? "START" : "STA",
                               active ? VPAD_COL_DPAD_ACT : VPAD_COL_BTN_IDLE,
-                              active ? WHITE : VPAD_COL_BTN_BDR,
-                              active ? BLACK : 0x07E0, s_vp.fsize);
+                              active ? VPAD_COL_TEXT_SOFT : VPAD_COL_BTN_BDR,
+                              active ? BLACK : 0x672C, s_vp.fsize);
             break;
         case VBTN_VOL:
             vpad_draw_vol_btn(active);
@@ -434,7 +437,7 @@ static void vpad_draw_single_control(uint16_t bit, uint8_t active)
             vpad_draw_box_btn(&s_vp.rc_exit,
                               (g_nes_font_avail && s_vp.fsize == 16U) ? "\xCD\xCB\xB3\xF6" : ((s_vp.left_w >= 100U) ? "EXIT" : "ESC"),
                               active ? RED : VPAD_COL_EXIT_IDLE,
-                              active ? WHITE : 0xC986, WHITE, s_vp.fsize);
+                              active ? VPAD_COL_TEXT_SOFT : 0x8904, VPAD_COL_TEXT_SOFT, s_vp.fsize);
             break;
         default:
             break;
@@ -453,7 +456,54 @@ static void vpad_setup_and_draw(void)
     s_vpad_vis_mask = 0;
     s_cached_npts   = 0;
 
-    if (lcddev.width >= 700U && lcddev.height >= 480U)
+    if (lcddev.width == 480U && lcddev.height >= 750U)
+    {
+        /* =====================================================================
+         * Primary Eye-Comfort Target: 480x800 Native Portrait (4.3" NT35510 0x5510)
+         * - Top Subtle Bar : 480x20  (y = 0..19, muted non-glare status strip)
+         * - Game Viewport  : 480x480 (y = 20..499, PURE 2x2 INTEGER PIXEL SCALING!
+         *                             100% aligned with NT35510 vertical gate scan
+         *                             & symmetric left/right eye TN viewing cone!)
+         * - Controller Deck: 480x300 (y = 500..799, GameBoy-style bottom deck with
+         *                             192x192 / 22.5mm D-Pad & 82px round B/A buttons!)
+         * ===================================================================== */
+        s_scale_mode       = 1;     /* Pure 2x2 integer upscale (240x2 = 480, 240x2 = 480) */
+        s_win_w            = 480;
+        s_win_h            = 480;
+        s_nes_xoff         = 8;     /* Standard 8px overscan trim -> exact 240*2 = 480px */
+        s_scr_xoff         = 0;
+        s_nes_yoff         = 20;
+
+        s_vp.enabled       = 1;
+        s_vp.portrait_deck = 1;
+        s_vp.deck_y        = 500;
+        s_vp.left_w        = 240;
+        s_vp.right_x       = 240;
+        s_vp.fsize         = 16;
+
+        /* Top Utility Row of Bottom Deck (y = 508..544): 5 buttons across 480px */
+        s_vp.rc_exit       = (vrect_t){   6, 508,  79, 544 };
+        s_vp.rc_vol        = (vrect_t){  85, 508, 168, 544 };
+        s_vp.rc_dmode      = (vrect_t){ 174, 508, 285, 544 };
+        s_vp.rc_select     = (vrect_t){ 291, 508, 380, 544 };
+        s_vp.rc_start      = (vrect_t){ 386, 508, 473, 544 };
+
+        /* Giant 192x192 px (22.5mm x 22.5mm, 64px wide arms) Anti-Mispress Cross D-Pad */
+        s_vp.dpad_cx       = 110;
+        s_vp.dpad_cy       = 674;
+        s_vp.dpad_arm      = 32;
+        s_vp.dpad_len      = 96;
+        s_vp.dpad_dead     = 23;
+        s_vp.dpad_hit_r    = 118;
+
+        /* Bottom-Right Arcade Cluster (x = 240..479, 240px spacious width!) */
+        s_vp.rc_tb         = (vrect_t){ 266, 558, 357, 602 };
+        s_vp.rc_ta         = (vrect_t){ 375, 558, 466, 602 };
+        s_vp.rc_b          = (vrect_t){ 262, 654, 343, 735 };  /* 82x82 (9.6mm) round B */
+        s_vp.rc_a          = (vrect_t){ 384, 616, 465, 697 };  /* 82x82 (9.6mm) round A */
+        s_vp.rc_ab         = (vrect_t){ 274, 748, 466, 792 };  /* Wide 193x45 [A + B] bar */
+    }
+    else if (lcddev.width >= 700U && lcddev.height >= 480U)
     {
         /* =====================================================================
          * Primary Target: 800x480 Capacitive Screen (4.3" NT35510/ILI9806, 7" SSD1963)
@@ -561,19 +611,34 @@ static void vpad_setup_and_draw(void)
         return;
     }
 
-    /* Paint Left & Right Handheld Controller Grips */
-    lcd_fill(0, 0, (uint16_t)(s_vp.left_w - 1U), (uint16_t)(lcddev.height - 1U), VPAD_COL_GRIP_BG);
-    lcd_fill(s_vp.right_x, 0, (uint16_t)(lcddev.width - 1U), (uint16_t)(lcddev.height - 1U), VPAD_COL_GRIP_BG);
-    lcd_draw_line((uint16_t)(s_vp.left_w - 1U), 0, (uint16_t)(s_vp.left_w - 1U), (uint16_t)(lcddev.height - 1U), VPAD_COL_DIVIDER);
-    lcd_draw_line(s_vp.right_x, 0, s_vp.right_x, (uint16_t)(lcddev.height - 1U), VPAD_COL_DIVIDER);
-
-    /* Subtle Mapper & Touch badge on 800x480 */
-    if (s_vp.left_w >= 150U)
+    if (s_vp.portrait_deck)
     {
-        char badge[28];
-        snprintf(badge, sizeof(badge), "MAP:%03d  %s", MapperNo, (tp_dev.touchtype & 0x80U) ? "5PT MULTI-TOUCH" : "TOUCH");
-        lcd_show_string(14, 108, (uint16_t)(s_vp.left_w - 20U), 12, 12, badge, 0x8430);
-        lcd_show_string((uint16_t)(s_vp.right_x + 20U), 108, 128, 12, 12, "ARCADE ACTION PAD", 0x8430);
+        /* Top muted status header (y = 0..19) + Bottom 480x300 GameBoy controller deck (y = 500..799) */
+        char top_info[64];
+        const char *aud_tag = (g_audio_codec_type == AUDIO_CODEC_WM8978) ? "WM8978G"
+                            : ((g_audio_codec_type == AUDIO_CODEC_ES8388) ? "ES8388" : "MUTE");
+        lcd_fill(0, 0, (uint16_t)(lcddev.width - 1U), (uint16_t)(s_nes_yoff - 1U), 0x0841U);
+        snprintf(top_info, sizeof(top_info), "MAP:%03d  AUDIO:%s  2x PIXEL-PERFECT PORTRAIT", MapperNo, aud_tag);
+        lcd_show_string(10, 4, (uint16_t)(lcddev.width - 20U), 12, 12, top_info, 0x7BEF);
+
+        lcd_fill(0, s_vp.deck_y, (uint16_t)(lcddev.width - 1U), (uint16_t)(lcddev.height - 1U), VPAD_COL_GRIP_BG);
+        lcd_draw_line(0, s_vp.deck_y, (uint16_t)(lcddev.width - 1U), s_vp.deck_y, VPAD_COL_DIVIDER);
+    }
+    else
+    {
+        /* Paint Left & Right Handheld Controller Grips (Landscape) */
+        lcd_fill(0, 0, (uint16_t)(s_vp.left_w - 1U), (uint16_t)(lcddev.height - 1U), VPAD_COL_GRIP_BG);
+        lcd_fill(s_vp.right_x, 0, (uint16_t)(lcddev.width - 1U), (uint16_t)(lcddev.height - 1U), VPAD_COL_GRIP_BG);
+        lcd_draw_line((uint16_t)(s_vp.left_w - 1U), 0, (uint16_t)(s_vp.left_w - 1U), (uint16_t)(lcddev.height - 1U), VPAD_COL_DIVIDER);
+        lcd_draw_line(s_vp.right_x, 0, s_vp.right_x, (uint16_t)(lcddev.height - 1U), VPAD_COL_DIVIDER);
+
+        if (s_vp.left_w >= 150U)
+        {
+            char badge[28];
+            snprintf(badge, sizeof(badge), "MAP:%03d  %s", MapperNo, (tp_dev.touchtype & 0x80U) ? "5PT MULTI-TOUCH" : "TOUCH");
+            lcd_show_string(14, 108, (uint16_t)(s_vp.left_w - 20U), 12, 12, badge, 0x8430);
+            lcd_show_string((uint16_t)(s_vp.right_x + 20U), 108, 128, 12, 12, "ARCADE ACTION PAD", 0x8430);
+        }
     }
 
     /* Draw D-Pad center pivot hub & optional 8-Way outer diagonal corner guides */
@@ -641,8 +706,10 @@ static uint8_t nes_touch_fast_poll(vpoint_t *out_pts)
                             }
                             else
                             {
-                                lx = rx;
-                                ly = ry;
+                                /* Clamp right/bottom edge on 480x800 Portrait NT35510 */
+                                if (rx > lcddev.width || ry > lcddev.height) continue;
+                                lx = (rx >= lcddev.width)  ? (uint16_t)(lcddev.width - 1U)  : rx;
+                                ly = (ry >= lcddev.height) ? (uint16_t)(lcddev.height - 1U) : ry;
                             }
                         }
                         else
@@ -778,36 +845,50 @@ static uint8_t vpad_poll_and_render(uint8_t *out_exit_req)
         int16_t  adx = (dx >= 0) ? dx : (int16_t)(-dx);
         int16_t  ady = (dy >= 0) ? dy : (int16_t)(-dy);
 
-        /* 1. Left Grip: EXIT, VOL, 4W/8W Mode Switch, and Large Anti-Mispress Cross D-Pad */
+        /* 1. Utility Buttons: EXIT, VOL, 4W/8W Mode Switch, SELECT, START */
+        if (s_vp.portrait_deck && ty < s_vp.deck_y)
+        {
+            continue; /* Ignore stray touches on the upper 480x480 game screen */
+        }
+
         if (vrect_hit(&s_vp.rc_exit, tx, ty, 2U))
         {
             vis_mask |= VBTN_EXIT;
+            continue;
         }
-        else if (vrect_hit(&s_vp.rc_vol, tx, ty, 2U))
+        if (vrect_hit(&s_vp.rc_vol, tx, ty, 2U))
         {
             vis_mask |= VBTN_VOL;
+            continue;
         }
-        else if (vrect_hit(&s_vp.rc_dmode, tx, ty, 2U))
+        if (vrect_hit(&s_vp.rc_dmode, tx, ty, 2U))
         {
             vis_mask |= VBTN_DMODE;
+            continue;
         }
-        else if (tx < (uint16_t)(s_vp.left_w + 24U) &&
-                 adx <= s_vp.dpad_hit_r && ady <= s_vp.dpad_hit_r)
+        if (vrect_hit(&s_vp.rc_select, tx, ty, 2U))
+        {
+            pad_bits |= NES_PAD_SELECT;
+            vis_mask |= VBTN_SELECT;
+            continue;
+        }
+        if (vrect_hit(&s_vp.rc_start, tx, ty, 2U))
+        {
+            pad_bits |= NES_PAD_START;
+            vis_mask |= VBTN_START;
+            continue;
+        }
+
+        /* 2. Giant Anti-Mispress Cross D-Pad (Left Zone) */
+        if (tx < (uint16_t)(s_vp.left_w + 18U) &&
+            (!s_vp.portrait_deck || ty >= 548U) &&
+            adx <= s_vp.dpad_hit_r && ady <= s_vp.dpad_hit_r)
         {
             int16_t major = (adx >= ady) ? adx : ady;
             int16_t minor = (adx >= ady) ? ady : adx;
 
             if (major >= s_vp.dpad_dead)
             {
-                /*
-                 * Anti-Diagonal Mispress Sectoring:
-                 * - In 4-Way mode (s_dpad_4way == 1): 100% dominant single axis (0% diagonal).
-                 * - In 8-Way mode (s_dpad_4way == 0):
-                 *     * Any touch within the cross arm width corridor (minor <= dpad_arm + 4 = 34px)
-                 *       is GUARANTEED pure single cardinal direction!
-                 *     * Diagonals ONLY trigger when deliberately pushed into the outer corner pocket
-                 *       ((adx + ady) >= dpad_len AND within strict 45+-8 deg wedge: 4*minor >= 3*major).
-                 */
                 uint8_t allow_diag = (!s_dpad_4way &&
                                       minor > (int16_t)(s_vp.dpad_arm + 4) &&
                                       (adx + ady) >= s_vp.dpad_len &&
@@ -833,46 +914,33 @@ static uint8_t vpad_poll_and_render(uint8_t *out_exit_req)
             }
         }
 
-        /* 2. Right Grip: SELECT, START, TB, TA, B, A (with thumb-bridge overlap), and A+B */
-        if (tx >= (uint16_t)(s_vp.right_x - 20U))
+        /* 3. Right Arcade Action Cluster: TB, TA, B, A (with thumb-bridge overlap), and A+B */
+        if (tx >= (uint16_t)(s_vp.right_x - 16U))
         {
-            if (vrect_hit(&s_vp.rc_select, tx, ty, 3U))
+            if (vrect_hit(&s_vp.rc_tb, tx, ty, 4U))
             {
-                pad_bits |= NES_PAD_SELECT;
-                vis_mask |= VBTN_SELECT;
+                vis_mask |= VBTN_TB;
+                if (turbo_on) pad_bits |= NES_PAD_B;
             }
-            else if (vrect_hit(&s_vp.rc_start, tx, ty, 3U))
+            if (vrect_hit(&s_vp.rc_ta, tx, ty, 4U))
             {
-                pad_bits |= NES_PAD_START;
-                vis_mask |= VBTN_START;
+                vis_mask |= VBTN_TA;
+                if (turbo_on) pad_bits |= NES_PAD_A;
             }
-            else
+            if (vrect_hit(&s_vp.rc_b, tx, ty, 7U))
             {
-                if (vrect_hit(&s_vp.rc_tb, tx, ty, 4U))
-                {
-                    vis_mask |= VBTN_TB;
-                    if (turbo_on) pad_bits |= NES_PAD_B;
-                }
-                if (vrect_hit(&s_vp.rc_ta, tx, ty, 4U))
-                {
-                    vis_mask |= VBTN_TA;
-                    if (turbo_on) pad_bits |= NES_PAD_A;
-                }
-                if (vrect_hit(&s_vp.rc_b, tx, ty, 7U))
-                {
-                    pad_bits |= NES_PAD_B;
-                    vis_mask |= VBTN_B;
-                }
-                if (vrect_hit(&s_vp.rc_a, tx, ty, 7U))
-                {
-                    pad_bits |= NES_PAD_A;
-                    vis_mask |= VBTN_A;
-                }
-                if (vrect_hit(&s_vp.rc_ab, tx, ty, 4U))
-                {
-                    pad_bits |= (uint8_t)(NES_PAD_A | NES_PAD_B);
-                    vis_mask |= VBTN_AB;
-                }
+                pad_bits |= NES_PAD_B;
+                vis_mask |= VBTN_B;
+            }
+            if (vrect_hit(&s_vp.rc_a, tx, ty, 7U))
+            {
+                pad_bits |= NES_PAD_A;
+                vis_mask |= VBTN_A;
+            }
+            if (vrect_hit(&s_vp.rc_ab, tx, ty, 4U))
+            {
+                pad_bits |= (uint8_t)(NES_PAD_A | NES_PAD_B);
+                vis_mask |= VBTN_AB;
             }
         }
     }
