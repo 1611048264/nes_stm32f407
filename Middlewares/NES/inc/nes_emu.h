@@ -85,6 +85,12 @@ nes_err_t nes_emu_run_memory(const uint8_t *rom_image, uint32_t rom_size);
 nes_err_t nes_emu_run_file(const char *filepath);
 #endif
 
+/**
+ * @brief  Dynamically adjust PPU frame skip at runtime (e.g. 0 for 1x 60FPS, 1 for 2x 30FPS).
+ * @param  skip_frames : Number of frames to skip per rendered frame (0 = 60FPS, 1 = 30FPS, 2 = 20FPS).
+ */
+void nes_emu_set_frame_skip(uint8_t skip_frames);
+
 /* =========================================================================================
  * Internal Core Globals Shared Across CPU (6502.s / C), PPU, APU, and Mappers
  * ========================================================================================= */

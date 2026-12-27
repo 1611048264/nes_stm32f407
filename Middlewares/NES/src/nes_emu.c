@@ -39,7 +39,13 @@ apu_t          *apu             = NULL;
 int16_t        *wave_buffers    = NULL;
 
 uint8_t        *romfile         = NULL;
-volatile uint32_t g_nes_framecnt = 0;
+volatile uint32_t g_nes_framecnt   = 0;
+static volatile uint8_t s_nes_skip_frame = NES_SKIP_FRAME;
+
+void nes_emu_set_frame_skip(uint8_t skip_frames)
+{
+    s_nes_skip_frame = skip_frames;
+}
 
 /* =========================================================================================
  * Internal Memory Allocation & Cleanup
@@ -332,7 +338,7 @@ static void nes_emulate_loop(void)
 
         g_nes_framecnt++;
         nes_frame++;
-        if (nes_frame > NES_SKIP_FRAME)
+        if (nes_frame > s_nes_skip_frame)
         {
             nes_frame = 0;
         }
