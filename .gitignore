@@ -1,0 +1,27 @@
+# Keil MDK-ARM intermediate & debug artifacts
+*.o
+*.d
+*.crf
+*.i
+*.lst
+*.axf
+*.htm
+*.lnp
+*.map
+*.dep
+*.sct
+*.bak
+*.plg
+*.tra
+*.uvgui.*
+*.uvguix.*
+JLinkLog.txt
+JLinkSettings.ini
+EventRecorderStub.scvd
+Output/build_log.txt
+Projects/MDK-ARM/Listings/
+Projects/MDK-ARM/Objects/
+Projects/MDK-ARM/DebugConfig/
+
+# Keep ready-to-flash HEX firmware
+!Output/atk_f407_nes.hex
