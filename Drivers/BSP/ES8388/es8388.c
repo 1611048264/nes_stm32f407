@@ -72,7 +72,11 @@ uint8_t es8388_init(void)
 {
     iic_init();                     /* 初始化IIC接口 */
     
-    es8388_write_reg(0x01, 0x58);
+    /* 先检测0x10地址ES8388是否应答，若为WM8978板则立即返回1避免无谓延时 */
+    if (es8388_write_reg(0x01, 0x58) != 0)
+    {
+        return 1;
+    }
     es8388_write_reg(0x01, 0x50);
     es8388_write_reg(0x02, 0xF3);
     es8388_write_reg(0x02, 0xF0);

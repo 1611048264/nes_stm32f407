@@ -1177,6 +1177,8 @@ static void ui_draw_status_strip(const ui_layout_t *ly)
     if (lcddev.width >= 700)
     {
         char fls_info[24];
+        const char *aud_str = (g_audio_codec_type == AUDIO_CODEC_WM8978) ? "WM8978"
+                            : ((g_audio_codec_type == AUDIO_CODEC_ES8388) ? "ES8388" : "NO-AUD");
         if (g_nes_flash_mounted)
         {
             snprintf(fls_info, sizeof(fls_info), "FLS:%luKB", (unsigned long)g_nes_flash_free_kb);
@@ -1185,15 +1187,15 @@ static void ui_draw_status_strip(const ui_layout_t *ly)
         {
             snprintf(fls_info, sizeof(fls_info), "FLS:--");
         }
-        snprintf(buf, sizeof(buf), "%s  SD:%s  %s  %s  VOL:%u/30  ROM:%u (%04X/GT%s)",
+        snprintf(buf, sizeof(buf), "%s  SD:%s  %s  %s  %s:%u/30  ROM:%u (%04X)",
                  flt_str,
                  g_nes_sd_mounted ? "OK" : "--",
                  fls_info,
                  usb_str,
+                 aud_str,
                  (unsigned)es8388set.mvol,
                  (unsigned)s_rom_count,
-                 (unsigned)lcddev.id,
-                 ((tp_dev.touchtype & 0x80U) && tp_dev.scan == gt9xxx_scan) ? g_gt9xxx_pid : "TP");
+                 (unsigned)lcddev.id);
     }
     else
     {

@@ -540,6 +540,11 @@
               <FilePath>..\..\Drivers\BSP\I2S\i2s.c</FilePath>
             </File>
             <File>
+              <FileName>wm8978.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\Drivers\BSP\WM8978\wm8978.c</FilePath>
+            </File>
+            <File>
               <FileName>es8388.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\..\Drivers\BSP\ES8388\es8388.c</FilePath>

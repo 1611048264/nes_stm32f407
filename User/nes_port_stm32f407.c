@@ -29,6 +29,7 @@
 #include "./BSP/TOUCH/touch.h"
 #include "./BSP/TPAD/tpad.h"
 #include "./BSP/I2S/i2s.h"
+#include "./BSP/WM8978/wm8978.h"
 #include "./BSP/ES8388/es8388.h"
 #include "./TEXT/text.h"
 #include "usb_app.h"
@@ -886,7 +887,7 @@ static uint8_t vpad_poll_and_render(uint8_t *out_exit_req)
         else if (es8388set.mvol < 30)  es8388set.mvol = 30;
         else                           es8388set.mvol = 0;
 
-        es8388_vol_set(es8388set.mvol);
+        nes_audio_codec_vol_set(es8388set.mvol);
     }
     vol_prev_down = (vis_mask & VBTN_VOL) ? 1U : 0U;
 
@@ -1101,8 +1102,22 @@ void nes_port_video_deinit(void)
 }
 
 /* =========================================================================================
- * 3. ES8388 + I2S2 Double-Buffered DMA Audio & Sub-Microsecond WFI Pacing
+ * 3. Dual-Codec (WM8978G / ES8388) + I2S2 Double-Buffered DMA Audio & WFI Pacing
  * ========================================================================================= */
+
+uint8_t g_audio_codec_type = AUDIO_CODEC_NONE;
+
+void nes_audio_codec_vol_set(uint8_t vol_0_30)
+{
+    if (g_audio_codec_type == AUDIO_CODEC_WM8978)
+    {
+        wm8978_vol_set_0_30(vol_0_30);
+    }
+    else if (g_audio_codec_type == AUDIO_CODEC_ES8388)
+    {
+        es8388_vol_set(vol_0_30);
+    }
+}
 
 #if NES_ENABLE_SOUND
 static void nes_i2s_dma_irq_cb(void)
@@ -1128,11 +1143,22 @@ int nes_port_audio_init(uint32_t sample_rate, uint16_t samples_per_frame)
     s_dma_tx_done  = 0;
     s_dma_free_idx = 0;
 
-    es8388_vol_set(es8388set.mvol);
-    es8388_input_cfg(0);
-    es8388_output_cfg(1, 1);
-    es8388_adda_cfg(1, 0);
-    es8388_i2s_cfg(0, 3);
+    if (g_audio_codec_type == AUDIO_CODEC_WM8978)
+    {
+        wm8978_adda_cfg(1, 0);          /* Enable DAC, disable ADC */
+        wm8978_input_cfg(0, 0, 0);      /* Mute MIC/LINEIN/AUX */
+        wm8978_output_cfg(1, 0);        /* Route DAC -> LMIX/RMIX */
+        wm8978_i2s_cfg(2, 0);           /* Philips I2S standard, 16-bit */
+        wm8978_vol_set_0_30(es8388set.mvol);
+    }
+    else if (g_audio_codec_type == AUDIO_CODEC_ES8388)
+    {
+        es8388_vol_set(es8388set.mvol);
+        es8388_input_cfg(0);
+        es8388_output_cfg(1, 1);
+        es8388_adda_cfg(1, 0);
+        es8388_i2s_cfg(0, 3);
+    }
 
     i2s_init(0, 2, 0, 1);
     i2s_samplerate_set(sample_rate);
@@ -1170,7 +1196,12 @@ void nes_port_audio_deinit(void)
 {
     i2s_play_stop();
     i2s_tx_callback = NULL;
-    es8388_vol_set(0);
+    nes_audio_codec_vol_set(0);
+    if (g_audio_codec_type == AUDIO_CODEC_WM8978)
+    {
+        wm8978_adda_cfg(0, 0);
+        wm8978_output_cfg(0, 0);
+    }
 
     myfree(SRAMIN, s_i2s_buf0); s_i2s_buf0 = NULL;
     myfree(SRAMIN, s_i2s_buf1); s_i2s_buf1 = NULL;
@@ -1251,7 +1282,7 @@ void nes_port_input_poll(uint8_t *pad1, uint8_t *pad2, uint8_t *exit_req)
             else if (es8388set.mvol < 30)  es8388set.mvol = 30;
             else                           es8388set.mvol = 0;
 
-            es8388_vol_set(es8388set.mvol);
+            nes_audio_codec_vol_set(es8388set.mvol);
             if (s_vp.enabled)
             {
                 lcd_set_window(0, 0, lcddev.width, lcddev.height);

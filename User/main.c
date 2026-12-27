@@ -22,6 +22,7 @@
 #include "./BSP/SDIO/sdio_sdcard.h"
 #include "./BSP/TOUCH/touch.h"
 #include "./BSP/TPAD/tpad.h"
+#include "./BSP/WM8978/wm8978.h"
 #include "./BSP/ES8388/es8388.h"
 #include "./MALLOC/malloc.h"
 #include "./FATFS/exfuns/exfuns.h"
@@ -73,9 +74,24 @@ int main(void)
     at24cxx_init();
     norflash_init();
 
-    /* Mute ES8388 immediately on boot to prevent speaker pop */
-    es8388_init();
-    es8388_vol_set(0);
+    /* Auto-detect onboard I2S Audio Codec over I2C (PB8/PB9):
+     *   - Explorer V1/V2: Wolfson WM8978 / WM8978G (I2C addr 0x1A)
+     *   - Explorer V3   : Everest ES8388           (I2C addr 0x10)
+     */
+    if (wm8978_init() == 0U)
+    {
+        g_audio_codec_type = AUDIO_CODEC_WM8978;
+        wm8978_vol_set_0_30(0);
+    }
+    else if (es8388_init() == 0U)
+    {
+        g_audio_codec_type = AUDIO_CODEC_ES8388;
+        es8388_vol_set(0);
+    }
+    else
+    {
+        g_audio_codec_type = AUDIO_CODEC_NONE;
+    }
 
     lcd_clear(BLACK);
     lcd_show_string(10, 10, lcddev.width - 20, 24, 24, "STM32F407 NES CONSOLE", 0xFFE0);
@@ -154,11 +170,13 @@ int main(void)
 
     /* Start USB OTG_FS Host in HID Mode (for USB Gamepad & USB Keyboard) */
     {
-        char info[80];
+        char info[96];
+        const char *codec_str = (g_audio_codec_type == AUDIO_CODEC_WM8978) ? "WM8978G"
+                              : ((g_audio_codec_type == AUDIO_CODEC_ES8388) ? "ES8388" : "NONE");
         lcd_fill(0, 64, lcddev.width - 1, 108, BLACK);
-        snprintf(info, sizeof(info), "LCD ID:0x%04X (%ux%u) Touch:%s",
+        snprintf(info, sizeof(info), "LCD:0x%04X(%ux%u) Touch:%s Audio:%s",
                  lcddev.id, lcddev.width, lcddev.height,
-                 (tp_dev.touchtype & 0x80U) ? "CTP Multi-Touch" : "RTP");
+                 (tp_dev.touchtype & 0x80U) ? "CTP" : "RTP", codec_str);
         lcd_show_string(10, 64, lcddev.width - 20, 16, 16, info, 0x07E0);
     }
     lcd_show_string(10, 86, lcddev.width - 20, 16, 16, "Starting USB Host HID & Virtual Gamepad...", WHITE);
@@ -166,9 +184,11 @@ int main(void)
 
     printf("\r\n========================================\r\n");
     printf(" STM32F407 Pure NES Console Ready!\r\n");
-    printf(" LCD ID: 0x%04X (%ux%u Landscape) | Touch:%s\r\n",
+    printf(" LCD ID: 0x%04X (%ux%u Landscape) | Touch:%s | Audio:%s\r\n",
            lcddev.id, lcddev.width, lcddev.height,
-           (tp_dev.touchtype & 0x80U) ? "CTP" : "RTP");
+           (tp_dev.touchtype & 0x80U) ? "CTP" : "RTP",
+           (g_audio_codec_type == AUDIO_CODEC_WM8978) ? "WM8978G"
+               : ((g_audio_codec_type == AUDIO_CODEC_ES8388) ? "ES8388" : "NONE"));
     printf(" Storage -> SD(0:):%u | SPI-Flash(1:, ID=0x%04X):%u (%lu KB free) | Font:%u\r\n",
            g_nes_sd_mounted, (unsigned)g_norflash_type,
            g_nes_flash_mounted, (unsigned long)g_nes_flash_free_kb, g_nes_font_avail);
