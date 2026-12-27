@@ -1,6 +1,14 @@
 /**
  * @file    nes_cheat.c
  * @brief   In-Game 6502 Memory Value Scanner ("Cheat Engine") & VirtuaNES Cheat Code Manager
+ * @details Upgraded specifically for FC/NES memory conventions:
+ *          - Smart Multi-Hypothesis Value Tracking (s_scan_tags): tracks Exact (N), Screen-1 (N-1,
+ *            used by Super Mario Bros $075A, Contra $0032, Adventure Island, etc., including 0->0xFF
+ *            underflow!), Screen+1 (N+1), and BCD encodings consistently across search rounds,
+ *            eliminating static unchanged bytes immediately on Round 2!
+ *          - Dedicated [-1] (Decrement-by-1) filter with 8-bit 0->0xFF wrap support.
+ *          - Priority sorting: changed internal NES_RAM ($0000-$07FF) candidates always appear on Page 1.
+ *          - Built-in classic FC cheat presets (Super Mario Bros 1/3, Contra, Adventure Island) on Tab 2.
  */
 
 #include <stdio.h>
@@ -25,12 +33,20 @@ extern uint8_t *nes_cpu6502_c_rom_ptr(uint16_t wAddr);
 #endif
 
 /* =========================================================================================
- * Constants & Color Palette (Low-Glare Matte Dark Console Dialog Theme)
+ * Constants, Hypothesis Bitmasks & Low-Glare Matte Dark Theme
  * ========================================================================================= */
 #define SCAN_RAM_BYTES          2048U       /* $0000 - $07FF (2KB 6502 Internal RAM)       */
 #define SCAN_SRAM_BYTES         8192U       /* $6000 - $7FFF (8KB Cartridge WRAM)          */
 #define SCAN_TOTAL_BYTES        10240U      /* Total searchable writable 6502 RAM          */
-#define SCAN_BITSET_BYTES       (SCAN_TOTAL_BYTES / 8U) /* 1280 bytes                      */
+#define SCAN_DISP_CACHE_MAX     256U        /* Priority-sorted top candidates cache        */
+
+/* Per-byte encoding hypothesis bitmask in s_scan_tags[] */
+#define TAG_RAW_REL             (1U << 0)   /* Alive via relative-only filter              */
+#define TAG_OFF_0               (1U << 1)   /* RAM == Input (Exact N)                      */
+#define TAG_OFF_M1              (1U << 2)   /* RAM == (uint8_t)(Input - 1) (Screen-1, SMB1)*/
+#define TAG_OFF_P1              (1U << 3)   /* RAM == (uint8_t)(Input + 1) (Screen+1)      */
+#define TAG_BCD                 (1U << 4)   /* RAM == BCD(Input) (e.g. 12 -> 0x12)         */
+#define TAG_ALL_INIT            (TAG_RAW_REL | TAG_OFF_0 | TAG_OFF_M1 | TAG_OFF_P1 | TAG_BCD)
 
 #define CCOL_BG                 0x0861U
 #define CCOL_PANEL              0x10A2U
@@ -57,7 +73,7 @@ extern uint8_t *nes_cpu6502_c_rom_ptr(uint16_t wAddr);
 #define CCOL_TXT_RED            0xF986U
 
 /* =========================================================================================
- * Cheat Table & Scanner Persistent State
+ * Data Structures & Module State
  * ========================================================================================= */
 typedef struct
 {
@@ -66,6 +82,26 @@ typedef struct
     uint8_t  op;        /* CHEAT_OP_LOCK_1B / 2B      */
     uint8_t  enabled;   /* 1 = active, 0 = paused     */
 } nes_cheat_slot_t;
+
+typedef struct
+{
+    uint16_t    addr;
+    uint8_t     op;
+    uint16_t    val;
+    const char *name_zh;
+    const char *name_en;
+} nes_preset_t;
+
+static const nes_preset_t s_presets[] = {
+    { 0x075AU, CHEAT_OP_LOCK_1B, 0x08U, "\xC2\xEA\xC0\xF6" "1:\xCE\xDE\xCF\xDE\xC3\xFC(075A)", "SMB1:Inf Lives(075A)" },
+    { 0x0756U, CHEAT_OP_LOCK_1B, 0x02U, "\xC2\xEA\xC0\xF6" "1:\xBB\xF0\xC7\xF2\xC9\xED(0756)", "SMB1:Fire Mario(0756)" },
+    { 0x079FU, CHEAT_OP_LOCK_1B, 0x09U, "\xC2\xEA\xC0\xF6" "1:\xCE\xDE\xB5\xD0\xD0\xC7(079F)", "SMB1:Star Invinc(079F)" },
+    { 0x0032U, CHEAT_OP_LOCK_1B, 0x09U, "\xBB\xEA\xB6\xB7\xC2\xDE:\xCE\xDE\xCF\xDE\xC3\xFC(0032)", "Contra:Inf Lives(0032)" },
+    { 0x00AAU, CHEAT_OP_LOCK_1B, 0x13U, "\xBB\xEA\xB6\xB7\xC2\xDE:S\xC9\xA2\xB5\xAF(00AA)",     "Contra:Spread Gun(00AA)" },
+    { 0x0736U, CHEAT_OP_LOCK_1B, 0x09U, "\xC2\xEA\xC0\xF6" "3:\xCE\xDE\xCF\xDE\xC3\xFC(0736)", "SMB3:Inf Lives(0736)" },
+    { 0x003FU, CHEAT_OP_LOCK_1B, 0x09U, "\xC3\xB0\xCF\xD5\xB5\xBA:\xCE\xDE\xCF\xDE\xC3\xFC(003F)", "AdvIsl:Inf Lives(003F)" }
+};
+#define NES_PRESET_COUNT        (sizeof(s_presets) / sizeof(s_presets[0]))
 
 typedef struct
 {
@@ -81,12 +117,12 @@ typedef struct
     crect_t  rc_tab_code;
     crect_t  rc_close;
 
-    /* Tab 1: Memory Value Scanner */
+    /* Tab 1: Smart 6502 RAM Value Scanner (7 filter buttons: 3 top + 4 bottom) */
     crect_t  rc_scan_val;
     crect_t  rc_scan_base;
     crect_t  rc_scan_reset;
     crect_t  rc_key[18];
-    crect_t  rc_flt[6];
+    crect_t  rc_flt[7];
     crect_t  rc_scan_hdr;
     crect_t  rc_scan_prev;
     crect_t  rc_scan_next;
@@ -96,13 +132,14 @@ typedef struct
     crect_t  rc_act_lock;
     crect_t  rc_act_edit;
 
-    /* Tab 2: VirtuaNES Cheat Code Entry & List */
+    /* Tab 2: VirtuaNES Cheat Code Entry, Preset Loader & 16-Slot List */
     crect_t  rc_fld_addr;
     crect_t  rc_fld_type;
     crect_t  rc_fld_val;
     crect_t  rc_live_peek;
     crect_t  rc_code_key[18];
     crect_t  rc_code_add;
+    crect_t  rc_code_preset;
     crect_t  rc_code_all;
     crect_t  rc_code_clr;
     crect_t  rc_code_hdr;
@@ -116,13 +153,17 @@ static uint8_t          s_cheat_cnt        = 0;
 static uint8_t          s_active_cheat_cnt = 0;
 static uint32_t         s_bound_rom_crc    = 0;
 
-/* Scanner buffers (allocated in SRAMEX on demand, freed on ROM exit) */
-static uint8_t         *s_scan_snap        = NULL;
-static uint8_t         *s_scan_bits        = NULL;
+/* Scanner buffers in SRAMEX (30KB total out of 963KB, freed when exiting ROM) */
+static uint8_t         *s_scan_snap        = NULL;  /* Baseline RAM snapshot for next comparison */
+static uint8_t         *s_scan_prev        = NULL;  /* Previous round value for "旧:X->现:Y" UI  */
+static uint8_t         *s_scan_tags        = NULL;  /* Active hypothesis bitmask (0 = eliminated)*/
+static uint16_t         s_disp_order[SCAN_DISP_CACHE_MAX];
+static uint16_t         s_disp_order_len   = 0;
 static uint8_t          s_scan_ready       = 0;
+static uint8_t          s_scan_round       = 0;
 static uint16_t         s_cand_cnt         = 0;
 static uint16_t         s_scan_page_top    = 0;
-static uint16_t         s_sel_addr         = 0x0000U;
+static uint16_t         s_sel_addr         = 0x075AU;
 static uint32_t         s_scan_input       = 3U;
 static uint8_t          s_scan_hex_mode    = 0U;    /* 0: Decimal (default), 1: Hex */
 static uint8_t          s_scan_input_fresh = 1U;
@@ -130,13 +171,14 @@ static uint8_t          s_scan_input_fresh = 1U;
 /* Tab & VirtuaNES Code Builder State */
 static uint8_t          s_cur_tab          = 0U;    /* 0: Memory Scanner, 1: Cheat Codes */
 static uint16_t         s_code_addr        = 0x075AU;
-static uint16_t         s_code_val         = 0x0009U;
+static uint16_t         s_code_val         = 0x0008U;
 static uint8_t          s_code_op          = CHEAT_OP_LOCK_1B;
-static uint8_t          s_code_focus       = 0U;    /* 0: Address box, 1: Value box */
+static uint8_t          s_code_focus       = 0U;
 static uint8_t          s_code_fresh       = 1U;
 static uint8_t          s_code_digits      = 0U;
 static uint8_t          s_code_page_top    = 0U;
-static char             s_toast_msg[64]    = "";
+static uint8_t          s_preset_idx       = 0U;
+static char             s_toast_msg[68]    = "";
 static uint16_t         s_toast_col        = CCOL_TXT_GREEN;
 
 /* =========================================================================================
@@ -145,11 +187,7 @@ static uint16_t         s_toast_col        = CCOL_TXT_GREEN;
 
 static uint16_t norm_6502_addr(uint16_t addr)
 {
-    if (addr < 0x2000U)
-    {
-        return (uint16_t)(addr & 0x07FFU);
-    }
-    return addr;
+    return (addr < 0x2000U) ? (uint16_t)(addr & 0x07FFU) : addr;
 }
 
 static const char *addr_region_tag(uint16_t addr)
@@ -166,10 +204,7 @@ static void recount_active_cheats(void)
     uint8_t cnt = 0;
     for (i = 0; i < s_cheat_cnt; i++)
     {
-        if (s_cheats[i].enabled)
-        {
-            cnt++;
-        }
+        if (s_cheats[i].enabled) cnt++;
     }
     s_active_cheat_cnt = cnt;
 }
@@ -188,7 +223,7 @@ uint8_t nes_cheat_peek8(uint16_t addr)
     {
         return K6502_Read(addr);
     }
-    return 0U; /* Never side-effect-read $2000-$5FFF PPU/APU/Joypad I/O ports */
+    return 0U;
 }
 
 uint8_t nes_cheat_poke8(uint16_t addr, uint8_t val)
@@ -207,7 +242,6 @@ uint8_t nes_cheat_poke8(uint16_t addr, uint8_t val)
     }
     if (addr >= 0x8000U)
     {
-        /* Allow patching PRG-ROM when ROM image resides in writable SRAM (not internal Flash) */
         if (romfile != NULL && RomHeader != NULL && (uintptr_t)romfile >= 0x20000000UL)
         {
             uint32_t hdr_sz   = 16UL + ((RomHeader->flags_1 & 0x04U) ? 512UL : 0UL);
@@ -254,7 +288,6 @@ static uint8_t add_or_update_cheat(uint16_t addr, uint8_t op, uint16_t val)
         return nes_cheat_poke8(na, (uint8_t)(val & 0xFFU));
     }
 
-    /* Per-frame locks only apply to writable RAM ($0000-$1FFF) or WRAM ($6000-$7FFF) or RAM-backed ROM */
     if (na >= 0x2000U && na < 0x6000U)
     {
         return 0U;
@@ -281,7 +314,6 @@ static uint8_t add_or_update_cheat(uint16_t addr, uint8_t op, uint16_t val)
         s_cheat_cnt++;
     }
 
-    /* Apply immediately so live preview reflects it right away */
     nes_cheat_poke8(na, (uint8_t)(val & 0xFFU));
     if (op == CHEAT_OP_LOCK_2B)
     {
@@ -300,26 +332,22 @@ void nes_cheat_on_rom_start(void)
         s_active_cheat_cnt = 0;
         s_bound_rom_crc    = NESrom_crc32;
         s_scan_ready       = 0;
+        s_scan_round       = 0;
         s_cand_cnt         = 0;
         s_scan_page_top    = 0;
-        s_sel_addr         = 0x0000U;
+        s_sel_addr         = 0x075AU;
     }
     s_toast_msg[0] = '\0';
 }
 
 void nes_cheat_on_rom_stop(void)
 {
-    if (s_scan_snap != NULL)
-    {
-        nes_port_free(s_scan_snap, NES_MEM_SLOW);
-        s_scan_snap = NULL;
-    }
-    if (s_scan_bits != NULL)
-    {
-        nes_port_free(s_scan_bits, NES_MEM_SLOW);
-        s_scan_bits = NULL;
-    }
-    s_scan_ready = 0;
+    if (s_scan_snap != NULL) { nes_port_free(s_scan_snap, NES_MEM_SLOW); s_scan_snap = NULL; }
+    if (s_scan_prev != NULL) { nes_port_free(s_scan_prev, NES_MEM_SLOW); s_scan_prev = NULL; }
+    if (s_scan_tags != NULL) { nes_port_free(s_scan_tags, NES_MEM_SLOW); s_scan_tags = NULL; }
+    s_scan_ready     = 0;
+    s_scan_round     = 0;
+    s_disp_order_len = 0;
 }
 
 void nes_cheat_apply_frame(void)
@@ -351,7 +379,7 @@ uint8_t nes_cheat_active_count(void)
 }
 
 /* =========================================================================================
- * 2. 6502 10KB RAM Value Scanner Engine ($0000-$07FF + $6000-$7FFF)
+ * 2. Smart Multi-Hypothesis 6502 RAM Scanner ($0000-$07FF + $6000-$7FFF)
  * ========================================================================================= */
 
 static uint16_t scan_idx_to_addr(uint16_t idx)
@@ -368,28 +396,98 @@ static uint8_t scan_read_live_idx(uint16_t idx)
     return (NES_SRAM != NULL) ? NES_SRAM[idx - SCAN_RAM_BYTES] : 0U;
 }
 
-static uint8_t scan_bit_get(uint16_t idx)
+/* Build priority-sorted display list:
+ *   1. NES_RAM ($0000-$07FF) candidates whose value CHANGED (e.g. $075A 2->1 jumps to #1!)
+ *   2. Remaining NES_RAM ($0000-$07FF) candidates
+ *   3. Cartridge WRAM ($6000-$7FFF) candidates whose value CHANGED
+ *   4. Remaining Cartridge WRAM ($6000-$7FFF) candidates */
+static void scan_rebuild_display_order(uint8_t use_live_vs_snap)
 {
-    return (uint8_t)((s_scan_bits[idx >> 3] >> (idx & 7U)) & 1U);
+    uint16_t i;
+    uint16_t n = 0;
+
+    s_disp_order_len = 0;
+    if (!s_scan_ready || s_scan_tags == NULL || s_scan_snap == NULL || s_scan_prev == NULL)
+    {
+        return;
+    }
+
+    /* Pass 1: Changed internal NES_RAM ($0000-$07FF) */
+    for (i = 0; i < SCAN_RAM_BYTES && n < SCAN_DISP_CACHE_MAX; i++)
+    {
+        if (s_scan_tags[i] != 0U)
+        {
+            uint8_t a = use_live_vs_snap ? scan_read_live_idx(i) : s_scan_snap[i];
+            uint8_t b = use_live_vs_snap ? s_scan_snap[i]        : s_scan_prev[i];
+            if (a != b) s_disp_order[n++] = i;
+        }
+    }
+    /* Pass 2: Unchanged internal NES_RAM ($0000-$07FF) */
+    for (i = 0; i < SCAN_RAM_BYTES && n < SCAN_DISP_CACHE_MAX; i++)
+    {
+        if (s_scan_tags[i] != 0U)
+        {
+            uint8_t a = use_live_vs_snap ? scan_read_live_idx(i) : s_scan_snap[i];
+            uint8_t b = use_live_vs_snap ? s_scan_snap[i]        : s_scan_prev[i];
+            if (a == b) s_disp_order[n++] = i;
+        }
+    }
+    /* Pass 3: Changed Cartridge WRAM ($6000-$7FFF) */
+    for (i = SCAN_RAM_BYTES; i < SCAN_TOTAL_BYTES && n < SCAN_DISP_CACHE_MAX; i++)
+    {
+        if (s_scan_tags[i] != 0U)
+        {
+            uint8_t a = use_live_vs_snap ? scan_read_live_idx(i) : s_scan_snap[i];
+            uint8_t b = use_live_vs_snap ? s_scan_snap[i]        : s_scan_prev[i];
+            if (a != b) s_disp_order[n++] = i;
+        }
+    }
+    /* Pass 4: Unchanged Cartridge WRAM ($6000-$7FFF) */
+    for (i = SCAN_RAM_BYTES; i < SCAN_TOTAL_BYTES && n < SCAN_DISP_CACHE_MAX; i++)
+    {
+        if (s_scan_tags[i] != 0U)
+        {
+            uint8_t a = use_live_vs_snap ? scan_read_live_idx(i) : s_scan_snap[i];
+            uint8_t b = use_live_vs_snap ? s_scan_snap[i]        : s_scan_prev[i];
+            if (a == b) s_disp_order[n++] = i;
+        }
+    }
+
+    s_disp_order_len = n;
 }
 
-static void scan_bit_clear(uint16_t idx)
+static uint16_t scan_get_display_idx(uint16_t nth)
 {
-    s_scan_bits[idx >> 3] &= (uint8_t)(~(1U << (idx & 7U)));
+    uint16_t i, seen;
+    if (!s_scan_ready || s_scan_tags == NULL || nth >= s_cand_cnt)
+    {
+        return 0xFFFFU;
+    }
+    if (nth < s_disp_order_len)
+    {
+        return s_disp_order[nth];
+    }
+
+    seen = 0;
+    for (i = 0; i < SCAN_TOTAL_BYTES; i++)
+    {
+        if (s_scan_tags[i] != 0U)
+        {
+            if (seen == nth) return i;
+            seen++;
+        }
+    }
+    return 0xFFFFU;
 }
 
 static void scan_reset_all(void)
 {
     uint16_t i;
-    if (s_scan_snap == NULL)
-    {
-        s_scan_snap = (uint8_t *)nes_port_malloc(SCAN_TOTAL_BYTES, NES_MEM_SLOW);
-    }
-    if (s_scan_bits == NULL)
-    {
-        s_scan_bits = (uint8_t *)nes_port_malloc(SCAN_BITSET_BYTES, NES_MEM_SLOW);
-    }
-    if (s_scan_snap == NULL || s_scan_bits == NULL)
+    if (s_scan_snap == NULL) s_scan_snap = (uint8_t *)nes_port_malloc(SCAN_TOTAL_BYTES, NES_MEM_SLOW);
+    if (s_scan_prev == NULL) s_scan_prev = (uint8_t *)nes_port_malloc(SCAN_TOTAL_BYTES, NES_MEM_SLOW);
+    if (s_scan_tags == NULL) s_scan_tags = (uint8_t *)nes_port_malloc(SCAN_TOTAL_BYTES, NES_MEM_SLOW);
+
+    if (s_scan_snap == NULL || s_scan_prev == NULL || s_scan_tags == NULL)
     {
         s_scan_ready = 0;
         s_cand_cnt   = 0;
@@ -398,33 +496,44 @@ static void scan_reset_all(void)
 
     for (i = 0; i < SCAN_TOTAL_BYTES; i++)
     {
-        s_scan_snap[i] = scan_read_live_idx(i);
+        uint8_t v      = scan_read_live_idx(i);
+        s_scan_snap[i] = v;
+        s_scan_prev[i] = v;
+        s_scan_tags[i] = TAG_ALL_INIT;
     }
-    memset(s_scan_bits, 0xFF, SCAN_BITSET_BYTES);
+
     s_cand_cnt      = SCAN_TOTAL_BYTES;
     s_scan_page_top = 0;
-    s_sel_addr      = 0x0000U;
+    s_scan_round    = 0;
     s_scan_ready    = 1U;
+    scan_rebuild_display_order(0U);
+    if (s_disp_order_len > 0U)
+    {
+        s_sel_addr = scan_idx_to_addr(s_disp_order[0]);
+    }
 }
 
 typedef enum
 {
-    SCAN_FLT_EXACT = 0,     /* cur == target                      */
-    SCAN_FLT_EXACT_M1,      /* cur == target || cur == target - 1 */
-    SCAN_FLT_SNAPSHOT,      /* save baseline snapshot only        */
-    SCAN_FLT_DEC,           /* cur < prev                         */
-    SCAN_FLT_INC,           /* cur > prev                         */
-    SCAN_FLT_SAME           /* cur == prev                        */
+    SCAN_FLT_SMART = 0,     /* Smart consistent offset: N, N-1 (SMB1/Contra), N+1, BCD */
+    SCAN_FLT_EXACT,         /* Strict raw byte: cur == target                           */
+    SCAN_FLT_SNAPSHOT,      /* Capture fresh baseline snapshot without eliminating      */
+    SCAN_FLT_MINUS1,        /* Exact decrement by 1: cur == (uint8_t)(prev - 1)         */
+    SCAN_FLT_DEC,           /* Decreased: cur < prev (plus 0 -> 0xFF life underflow)    */
+    SCAN_FLT_INC,           /* Increased: cur > prev                                    */
+    SCAN_FLT_SAME           /* Unchanged: cur == prev                                   */
 } scan_filter_t;
 
 static void scan_run_filter(scan_filter_t flt, uint8_t target_val)
 {
     uint16_t i;
-    uint16_t remain = 0;
-    uint16_t first_addr = 0xFFFFU;
-    uint8_t  sel_still_valid = 0;
+    uint16_t remain   = 0;
+    uint8_t  has_bcd  = (!s_scan_hex_mode && target_val < 100U) ? 1U : 0U;
+    uint8_t  bcd_val  = has_bcd ? (uint8_t)(((target_val / 10U) << 4) | (target_val % 10U)) : 0U;
+    uint8_t  val_m1   = (uint8_t)(target_val - 1U); /* Wraps 0 -> 0xFF for SMB1 Game Over! */
+    uint8_t  val_p1   = (uint8_t)(target_val + 1U);
 
-    if (!s_scan_ready || s_scan_snap == NULL || s_scan_bits == NULL)
+    if (!s_scan_ready || s_scan_snap == NULL || s_scan_prev == NULL || s_scan_tags == NULL)
     {
         scan_reset_all();
         if (!s_scan_ready) return;
@@ -434,17 +543,23 @@ static void scan_run_filter(scan_filter_t flt, uint8_t target_val)
     {
         for (i = 0; i < SCAN_TOTAL_BYTES; i++)
         {
-            s_scan_snap[i] = scan_read_live_idx(i);
-            if (scan_bit_get(i)) remain++;
+            uint8_t cur    = scan_read_live_idx(i);
+            s_scan_prev[i] = s_scan_snap[i];
+            s_scan_snap[i] = cur;
+            if (s_scan_tags[i] != 0U) remain++;
         }
         s_cand_cnt = remain;
+        scan_rebuild_display_order(0U);
         return;
     }
 
     for (i = 0; i < SCAN_TOTAL_BYTES; i++)
     {
-        uint8_t cur, prev, keep = 0;
-        if (!scan_bit_get(i))
+        uint8_t old_tags = s_scan_tags[i];
+        uint8_t new_tags = 0U;
+        uint8_t cur, prev;
+
+        if (old_tags == 0U)
         {
             continue;
         }
@@ -454,81 +569,73 @@ static void scan_run_filter(scan_filter_t flt, uint8_t target_val)
 
         switch (flt)
         {
+            case SCAN_FLT_SMART:
+                /* Each address only keeps encoding hypotheses that matched EVERY round so far! */
+                if ((old_tags & TAG_OFF_0)  && cur == target_val)            new_tags |= TAG_OFF_0;
+                if ((old_tags & TAG_OFF_M1) && cur == val_m1)                new_tags |= TAG_OFF_M1;
+                if ((old_tags & TAG_OFF_P1) && cur == val_p1)                new_tags |= TAG_OFF_P1;
+                if ((old_tags & TAG_BCD)    && has_bcd && cur == bcd_val)    new_tags |= TAG_BCD;
+                break;
+
             case SCAN_FLT_EXACT:
-                keep = (cur == target_val) ? 1U : 0U;
+                if (cur == target_val)
+                {
+                    new_tags = TAG_OFF_0;
+                }
                 break;
-            case SCAN_FLT_EXACT_M1:
-                keep = (cur == target_val || (target_val > 0U && cur == (uint8_t)(target_val - 1U))) ? 1U : 0U;
+
+            case SCAN_FLT_MINUS1:
+                if (cur == (uint8_t)(prev - 1U))
+                {
+                    new_tags = old_tags;
+                }
                 break;
+
             case SCAN_FLT_DEC:
-                keep = (cur < prev) ? 1U : 0U;
+                if (cur < prev || (prev == 0U && cur == 0xFFU))
+                {
+                    new_tags = old_tags;
+                }
                 break;
+
             case SCAN_FLT_INC:
-                keep = (cur > prev) ? 1U : 0U;
+                if (cur > prev)
+                {
+                    new_tags = old_tags;
+                }
                 break;
+
             case SCAN_FLT_SAME:
-                keep = (cur == prev) ? 1U : 0U;
+                if (cur == prev)
+                {
+                    new_tags = old_tags;
+                }
                 break;
+
             default:
-                keep = 1U;
+                new_tags = old_tags;
                 break;
         }
 
-        if (keep)
+        s_scan_tags[i] = new_tags;
+        if (new_tags != 0U)
         {
-            uint16_t a = scan_idx_to_addr(i);
+            s_scan_prev[i] = (s_scan_round == 0U) ? cur : prev;
             s_scan_snap[i] = cur;
-            if (first_addr == 0xFFFFU) first_addr = a;
-            if (a == s_sel_addr) sel_still_valid = 1U;
             remain++;
         }
-        else
-        {
-            scan_bit_clear(i);
-        }
     }
 
+    s_scan_round++;
     s_cand_cnt      = remain;
     s_scan_page_top = 0;
-    if (!sel_still_valid && first_addr != 0xFFFFU)
+    scan_rebuild_display_order(0U);
+
+    if (s_disp_order_len > 0U)
     {
-        s_sel_addr = first_addr;
+        /* Auto-select top #1 priority candidate (e.g. changed NES_RAM $075A!) */
+        s_sel_addr = scan_idx_to_addr(s_disp_order[0]);
     }
-}
-
-/* Return linear index (0..10239) of the nth active candidate, or 0xFFFF if out of range */
-static uint16_t scan_nth_candidate_idx(uint16_t nth)
-{
-    uint16_t byte_i;
-    uint16_t seen = 0;
-
-    if (!s_scan_ready || s_scan_bits == NULL || nth >= s_cand_cnt)
-    {
-        return 0xFFFFU;
-    }
-
-    for (byte_i = 0; byte_i < SCAN_BITSET_BYTES; byte_i++)
-    {
-        uint8_t b = s_scan_bits[byte_i];
-        if (b == 0U) continue;
-
-        /* Fast bit count in byte */
-        {
-            uint8_t bit;
-            for (bit = 0; bit < 8U; bit++)
-            {
-                if (b & (1U << bit))
-                {
-                    if (seen == nth)
-                    {
-                        return (uint16_t)((byte_i << 3) + bit);
-                    }
-                    seen++;
-                }
-            }
-        }
-    }
-    return 0xFFFFU;
 }
 
 /* =========================================================================================
@@ -593,26 +700,31 @@ static void cheat_compute_ui(cheat_ui_t *u)
     if (u->portrait)
     {
         /* Spacious 480x800 Native Portrait Full-Screen Console Overlay */
-        uint8_t i;
+        uint8_t c;
         u->rc_dlg       = (crect_t){   4,   6, 475, 793 };
         u->rc_tab_scan  = (crect_t){  10,  12, 181,  50 };
         u->rc_tab_code  = (crect_t){ 187,  12, 358,  50 };
         u->rc_close     = (crect_t){ 366,  12, 469,  50 };
 
-        /* Tab 1: Memory Value Scanner */
+        /* Tab 1: Smart 6502 RAM Value Scanner */
         u->rc_scan_val   = (crect_t){  10,  60, 281,  98 };
         u->rc_scan_base  = (crect_t){ 287,  60, 376,  98 };
         u->rc_scan_reset = (crect_t){ 382,  60, 469,  98 };
         cheat_build_keypad_grid(u->rc_key, 10, 469, 104, 38, 4);
 
-        for (i = 0; i < 6U; i++)
+        /* Filter Row 1 (3 wide buttons: 智能搜值 | 精确=原值 | 拍新快照) */
+        for (c = 0; c < 3U; c++)
         {
-            uint8_t  r   = (uint8_t)(i / 3U);
-            uint8_t  c   = (uint8_t)(i % 3U);
             uint16_t fx0 = (uint16_t)(10U + c * 155U);
             uint16_t fx1 = (c == 2U) ? 469U : (uint16_t)(fx0 + 149U);
-            uint16_t fy0 = (uint16_t)(230U + r * 42U);
-            u->rc_flt[i] = (crect_t){ fx0, fy0, fx1, (uint16_t)(fy0 + 37U) };
+            u->rc_flt[c] = (crect_t){ fx0, 230, fx1, 267 };
+        }
+        /* Filter Row 2 (4 buttons: 减1(-1) | 变小 < | 变大 > | 不变 ==) */
+        for (c = 0; c < 4U; c++)
+        {
+            uint16_t fx0 = (uint16_t)(10U + c * 116U);
+            uint16_t fx1 = (c == 3U) ? 469U : (uint16_t)(fx0 + 111U);
+            u->rc_flt[3U + c] = (crect_t){ fx0, 271, fx1, 308 };
         }
 
         u->rc_scan_hdr  = (crect_t){  10, 316, 316, 347 };
@@ -629,24 +741,25 @@ static void cheat_compute_ui(cheat_ui_t *u)
         u->rc_act_lock  = (crect_t){ 152, 727, 335, 783 };
         u->rc_act_edit  = (crect_t){ 342, 727, 469, 783 };
 
-        /* Tab 2: VirtuaNES Cheat Code Builder & 16-Slot List */
-        u->rc_fld_addr  = (crect_t){  10,  60, 155, 100 };
-        u->rc_fld_type  = (crect_t){ 162,  60, 311, 100 };
-        u->rc_fld_val   = (crect_t){ 318,  60, 469, 100 };
-        u->rc_live_peek = (crect_t){  10, 104, 469, 128 };
+        /* Tab 2: VirtuaNES Cheat Code Builder, Classic Presets & 16-Slot List */
+        u->rc_fld_addr    = (crect_t){  10,  60, 155, 100 };
+        u->rc_fld_type    = (crect_t){ 162,  60, 311, 100 };
+        u->rc_fld_val     = (crect_t){ 318,  60, 469, 100 };
+        u->rc_live_peek   = (crect_t){  10, 104, 469, 128 };
         cheat_build_keypad_grid(u->rc_code_key, 10, 469, 132, 38, 4);
 
-        u->rc_code_add  = (crect_t){  10, 258, 255, 300 };
-        u->rc_code_all  = (crect_t){ 262, 258, 362, 300 };
-        u->rc_code_clr  = (crect_t){ 369, 258, 469, 300 };
-        u->rc_code_hdr  = (crect_t){  10, 306, 316, 337 };
-        u->rc_code_prev = (crect_t){ 322, 306, 392, 337 };
-        u->rc_code_next = (crect_t){ 398, 306, 469, 337 };
-        u->code_lx0     = 10;
-        u->code_lx1     = 469;
-        u->code_ly0     = 342;
-        u->code_row_h   = 54;
-        u->code_rows    = 8;
+        u->rc_code_add    = (crect_t){  10, 258, 193, 300 };
+        u->rc_code_preset = (crect_t){ 199, 258, 297, 300 };
+        u->rc_code_all    = (crect_t){ 303, 258, 383, 300 };
+        u->rc_code_clr    = (crect_t){ 389, 258, 469, 300 };
+        u->rc_code_hdr    = (crect_t){  10, 306, 316, 337 };
+        u->rc_code_prev   = (crect_t){ 322, 306, 392, 337 };
+        u->rc_code_next   = (crect_t){ 398, 306, 469, 337 };
+        u->code_lx0       = 10;
+        u->code_lx1       = 469;
+        u->code_ly0       = 342;
+        u->code_row_h     = 54;
+        u->code_rows      = 8;
     }
     else
     {
@@ -662,31 +775,35 @@ static void cheat_compute_ui(cheat_ui_t *u)
         uint16_t rw    = (uint16_t)(rx1 - rx0 + 1U);
         uint16_t hdr_b = (h >= 440U) ? 42U : 30U;
         uint16_t kh    = (h >= 440U) ? 38U : 24U;
-        uint8_t  i;
+        uint16_t fy_r1 = (uint16_t)(hdr_b + 24U + 4U * (kh + 3U));
+        uint16_t fy_r2 = (uint16_t)(fy_r1 + kh + 4U);
+        uint8_t  c;
 
         u->rc_dlg       = (crect_t){ 3, 3, (uint16_t)(w - 4U), (uint16_t)(h - 4U) };
         u->rc_tab_scan  = (crect_t){ lx0, 7, (uint16_t)(lx0 + lw * 2U / 3U), hdr_b };
         u->rc_tab_code  = (crect_t){ (uint16_t)(lx0 + lw * 2U / 3U + 6U), 7, (uint16_t)(w - 116U), hdr_b };
         u->rc_close     = (crect_t){ (uint16_t)(w - 110U), 7, rx1, hdr_b };
 
-        /* Left Pane: Input + Keypad + Filters */
         u->rc_scan_val   = (crect_t){ lx0, (uint16_t)(hdr_b + 8U), (uint16_t)(lx0 + lw / 2U), (uint16_t)(hdr_b + 8U + kh) };
         u->rc_scan_base  = (crect_t){ (uint16_t)(lx0 + lw / 2U + 4U), (uint16_t)(hdr_b + 8U), (uint16_t)(lx1 - lw / 4U), (uint16_t)(hdr_b + 8U + kh) };
         u->rc_scan_reset = (crect_t){ (uint16_t)(lx1 - lw / 4U + 4U), (uint16_t)(hdr_b + 8U), lx1, (uint16_t)(hdr_b + 8U + kh) };
         cheat_build_keypad_grid(u->rc_key, lx0, lx1, (uint16_t)(hdr_b + 14U + kh), kh, 4);
 
-        for (i = 0; i < 6U; i++)
+        for (c = 0; c < 3U; c++)
         {
-            uint8_t  r   = (uint8_t)(i / 3U);
-            uint8_t  c   = (uint8_t)(i % 3U);
             uint16_t fw  = (uint16_t)((lw - 8U) / 3U);
             uint16_t fx0 = (uint16_t)(lx0 + c * (fw + 4U));
             uint16_t fx1 = (c == 2U) ? lx1 : (uint16_t)(fx0 + fw - 1U);
-            uint16_t fy0 = (uint16_t)(hdr_b + 24U + 4U * (kh + 3U) + r * (kh + 4U));
-            u->rc_flt[i] = (crect_t){ fx0, fy0, fx1, (uint16_t)(fy0 + kh - 1U) };
+            u->rc_flt[c] = (crect_t){ fx0, fy_r1, fx1, (uint16_t)(fy_r1 + kh - 1U) };
+        }
+        for (c = 0; c < 4U; c++)
+        {
+            uint16_t fw  = (uint16_t)((lw - 12U) / 4U);
+            uint16_t fx0 = (uint16_t)(lx0 + c * (fw + 4U));
+            uint16_t fx1 = (c == 3U) ? lx1 : (uint16_t)(fx0 + fw - 1U);
+            u->rc_flt[3U + c] = (crect_t){ fx0, fy_r2, fx1, (uint16_t)(fy_r2 + kh - 1U) };
         }
 
-        /* Right Pane: List + Action Buttons */
         u->rc_scan_hdr  = (crect_t){ rx0, (uint16_t)(hdr_b + 8U), (uint16_t)(rx1 - 126U), (uint16_t)(hdr_b + 36U) };
         u->rc_scan_prev = (crect_t){ (uint16_t)(rx1 - 122U), (uint16_t)(hdr_b + 8U), (uint16_t)(rx1 - 63U), (uint16_t)(hdr_b + 36U) };
         u->rc_scan_next = (crect_t){ (uint16_t)(rx1 - 59U),  (uint16_t)(hdr_b + 8U), rx1, (uint16_t)(hdr_b + 36U) };
@@ -702,24 +819,24 @@ static void cheat_compute_ui(cheat_ui_t *u)
         u->rc_act_lock  = (crect_t){ (uint16_t)(rx0 + rw / 3U + 1U), (uint16_t)(h - kh - 8U), (uint16_t)(rx1 - rw / 3U - 1U), (uint16_t)(h - 8U) };
         u->rc_act_edit  = (crect_t){ (uint16_t)(rx1 - rw / 3U + 3U), (uint16_t)(h - kh - 8U), rx1, (uint16_t)(h - 8U) };
 
-        /* Tab 2 Landscape */
-        u->rc_fld_addr  = (crect_t){ lx0, (uint16_t)(hdr_b + 8U), (uint16_t)(lx0 + lw / 3U - 2U), (uint16_t)(hdr_b + 8U + kh) };
-        u->rc_fld_type  = (crect_t){ (uint16_t)(lx0 + lw / 3U + 2U), (uint16_t)(hdr_b + 8U), (uint16_t)(lx1 - lw / 3U - 2U), (uint16_t)(hdr_b + 8U + kh) };
-        u->rc_fld_val   = (crect_t){ (uint16_t)(lx1 - lw / 3U + 2U), (uint16_t)(hdr_b + 8U), lx1, (uint16_t)(hdr_b + 8U + kh) };
-        u->rc_live_peek = (crect_t){ lx0, (uint16_t)(hdr_b + 12U + kh), lx1, (uint16_t)(hdr_b + 34U + kh) };
+        u->rc_fld_addr    = (crect_t){ lx0, (uint16_t)(hdr_b + 8U), (uint16_t)(lx0 + lw / 3U - 2U), (uint16_t)(hdr_b + 8U + kh) };
+        u->rc_fld_type    = (crect_t){ (uint16_t)(lx0 + lw / 3U + 2U), (uint16_t)(hdr_b + 8U), (uint16_t)(lx1 - lw / 3U - 2U), (uint16_t)(hdr_b + 8U + kh) };
+        u->rc_fld_val     = (crect_t){ (uint16_t)(lx1 - lw / 3U + 2U), (uint16_t)(hdr_b + 8U), lx1, (uint16_t)(hdr_b + 8U + kh) };
+        u->rc_live_peek   = (crect_t){ lx0, (uint16_t)(hdr_b + 12U + kh), lx1, (uint16_t)(hdr_b + 34U + kh) };
         cheat_build_keypad_grid(u->rc_code_key, lx0, lx1, (uint16_t)(hdr_b + 38U + kh), kh, 4);
 
-        u->rc_code_add  = (crect_t){ lx0, (uint16_t)(h - kh - 8U), (uint16_t)(lx0 + lw / 2U), (uint16_t)(h - 8U) };
-        u->rc_code_all  = (crect_t){ (uint16_t)(lx0 + lw / 2U + 4U), (uint16_t)(h - kh - 8U), (uint16_t)(lx1 - lw / 4U), (uint16_t)(h - 8U) };
-        u->rc_code_clr  = (crect_t){ (uint16_t)(lx1 - lw / 4U + 4U), (uint16_t)(h - kh - 8U), lx1, (uint16_t)(h - 8U) };
-        u->rc_code_hdr  = u->rc_scan_hdr;
-        u->rc_code_prev = u->rc_scan_prev;
-        u->rc_code_next = u->rc_scan_next;
-        u->code_lx0     = rx0;
-        u->code_lx1     = rx1;
-        u->code_ly0     = (uint16_t)(hdr_b + 40U);
-        u->code_row_h   = (h >= 440U) ? 44U : 28U;
-        u->code_rows    = (uint16_t)((h - u->code_ly0 - 10U) / u->code_row_h);
+        u->rc_code_add    = (crect_t){ lx0, (uint16_t)(h - kh - 8U), (uint16_t)(lx0 + lw * 2U / 5U), (uint16_t)(h - 8U) };
+        u->rc_code_preset = (crect_t){ (uint16_t)(lx0 + lw * 2U / 5U + 3U), (uint16_t)(h - kh - 8U), (uint16_t)(lx0 + lw * 3U / 5U), (uint16_t)(h - 8U) };
+        u->rc_code_all    = (crect_t){ (uint16_t)(lx0 + lw * 3U / 5U + 3U), (uint16_t)(h - kh - 8U), (uint16_t)(lx0 + lw * 4U / 5U), (uint16_t)(h - 8U) };
+        u->rc_code_clr    = (crect_t){ (uint16_t)(lx0 + lw * 4U / 5U + 3U), (uint16_t)(h - kh - 8U), lx1, (uint16_t)(h - 8U) };
+        u->rc_code_hdr    = u->rc_scan_hdr;
+        u->rc_code_prev   = u->rc_scan_prev;
+        u->rc_code_next   = u->rc_scan_next;
+        u->code_lx0       = rx0;
+        u->code_lx1       = rx1;
+        u->code_ly0       = (uint16_t)(hdr_b + 40U);
+        u->code_row_h     = (h >= 440U) ? 44U : 28U;
+        u->code_rows      = (uint16_t)((h - u->code_ly0 - 10U) / u->code_row_h);
         if (u->code_rows < 3U) u->code_rows = 3U;
     }
 }
@@ -785,11 +902,13 @@ static void cheat_draw_header(const cheat_ui_t *u)
 
 static void cheat_draw_scan_list_and_footer(const cheat_ui_t *u)
 {
-    char     buf[80];
+    char     buf[88];
     uint16_t r;
-    uint8_t  v8 = (uint8_t)(s_scan_input & 0xFFU);
+    uint8_t  v8       = (uint8_t)(s_scan_input & 0xFFU);
+    uint16_t cur_page = (uint16_t)(s_scan_page_top / u->scan_rows + 1U);
+    uint16_t tot_page = (s_cand_cnt > 0U) ? (uint16_t)((s_cand_cnt + u->scan_rows - 1U) / u->scan_rows) : 1U;
 
-    /* Candidate Count Header + Pagination */
+    /* Candidate Count Header + Page Indicator */
     lcd_fill(u->rc_scan_hdr.x0, u->rc_scan_hdr.y0, u->rc_scan_hdr.x1, u->rc_scan_hdr.y1, CCOL_HEADER);
     if (s_toast_msg[0] != '\0')
     {
@@ -802,11 +921,13 @@ static void cheat_draw_scan_list_and_footer(const cheat_ui_t *u)
     {
         if (g_nes_font_avail && u->fsize == 16U)
         {
-            snprintf(buf, sizeof(buf), "\xBA\xF2\xD1\xA1:%u / %u", (unsigned)s_cand_cnt, (unsigned)SCAN_TOTAL_BYTES);
+            snprintf(buf, sizeof(buf), "\xBA\xF2\xD1\xA1:%u  (%u/%u\xD2\xB3)",
+                     (unsigned)s_cand_cnt, (unsigned)cur_page, (unsigned)tot_page);
         }
         else
         {
-            snprintf(buf, sizeof(buf), "MATCH:%u/%u", (unsigned)s_cand_cnt, (unsigned)SCAN_TOTAL_BYTES);
+            snprintf(buf, sizeof(buf), "MATCH:%u (P%u/%u)",
+                     (unsigned)s_cand_cnt, (unsigned)cur_page, (unsigned)tot_page);
         }
         cdraw_text((uint16_t)(u->rc_scan_hdr.x0 + 6U),
                    (uint16_t)(u->rc_scan_hdr.y0 + (u->rc_scan_hdr.y1 - u->rc_scan_hdr.y0 + 1U - u->fsize) / 2U),
@@ -821,24 +942,42 @@ static void cheat_draw_scan_list_and_footer(const cheat_ui_t *u)
               (g_nes_font_avail && u->fsize == 16U) ? "\xCF\xC2\xD2\xB3" : "PG+",
               CCOL_BTN_IDLE, CCOL_BORDER, CCOL_TXT_MAIN, u->fsize);
 
-    /* Candidate Rows */
+    /* Priority-Sorted Candidate Rows */
     for (r = 0; r < u->scan_rows; r++)
     {
         uint16_t ry0  = (uint16_t)(u->scan_ly0 + r * u->scan_row_h);
         uint16_t ry1  = (uint16_t)(ry0 + u->scan_row_h - 2U);
         uint16_t nth  = (uint16_t)(s_scan_page_top + r);
-        uint16_t lidx = scan_nth_candidate_idx(nth);
+        uint16_t lidx = scan_get_display_idx(nth);
 
         if (lidx != 0xFFFFU)
         {
             uint16_t addr   = scan_idx_to_addr(lidx);
-            uint8_t  prev_v = s_scan_snap[lidx];
-            uint8_t  cur_v  = scan_read_live_idx(lidx);
+            uint8_t  live_v = scan_read_live_idx(lidx);
+            uint8_t  snap_v = s_scan_snap[lidx];
+            /* If RAM changed since last filter (e.g. just reopened after losing a life), show snap->live;
+             * otherwise show the transition prev->snap that matched the most recent filter! */
+            uint8_t  old_v  = (live_v != snap_v) ? snap_v : s_scan_prev[lidx];
+            uint8_t  tags   = s_scan_tags[lidx];
             int16_t  cslot  = find_cheat_by_addr(addr);
             uint8_t  is_sel = (addr == s_sel_addr) ? 1U : 0U;
             uint16_t rbg    = is_sel ? CCOL_ROW_SEL : ((r & 1U) ? CCOL_ROW_ODD : CCOL_ROW_EVEN);
-            uint16_t rfg    = is_sel ? CCOL_TXT_GOLD : CCOL_TXT_MAIN;
+            uint16_t rfg    = is_sel ? CCOL_TXT_GOLD : ((old_v != live_v) ? CCOL_TXT_CYAN : CCOL_TXT_MAIN);
             uint16_t ty     = (uint16_t)(ry0 + (u->scan_row_h - 1U - u->fsize) / 2U);
+            const char *hint = "";
+
+            if (cslot >= 0 && s_cheats[cslot].enabled)
+            {
+                hint = (g_nes_font_avail && u->fsize == 16U) ? " [\xD2\xD1\xCB\xF8]" : " [LCK]";
+            }
+            else if ((tags & TAG_OFF_M1) && !(tags & TAG_OFF_0) && s_scan_round > 0U)
+            {
+                hint = (g_nes_font_avail && u->fsize == 16U) ? " [\xC6\xC1\xCF\xD4-1]" : " [N-1]";
+            }
+            else if ((tags & TAG_OFF_P1) && !(tags & TAG_OFF_0) && s_scan_round > 0U)
+            {
+                hint = (g_nes_font_avail && u->fsize == 16U) ? " [\xC6\xC1\xCF\xD4+1]" : " [N+1]";
+            }
 
             lcd_fill(u->scan_lx0, ry0, u->scan_lx1, ry1, rbg);
             if (is_sel)
@@ -850,15 +989,13 @@ static void cheat_draw_scan_list_and_footer(const cheat_ui_t *u)
             {
                 snprintf(buf, sizeof(buf), "$%04X [%s] \xBE\xC9:%u->\xCF\xD6:%u (0x%02X)%s",
                          (unsigned)addr,
-                         (addr < 0x2000U) ? "RAM " : "WRAM",
-                         (unsigned)prev_v, (unsigned)cur_v, (unsigned)cur_v,
-                         (cslot >= 0 && s_cheats[cslot].enabled) ? " [\xD2\xD1\xCB\xF8]" : "");
+                         (addr < 0x2000U) ? "RAM" : "WRM",
+                         (unsigned)old_v, (unsigned)live_v, (unsigned)live_v, hint);
             }
             else
             {
                 snprintf(buf, sizeof(buf), "$%04X %u->%u(0x%02X)%s",
-                         (unsigned)addr, (unsigned)prev_v, (unsigned)cur_v, (unsigned)cur_v,
-                         (cslot >= 0 && s_cheats[cslot].enabled) ? " [LCK]" : "");
+                         (unsigned)addr, (unsigned)old_v, (unsigned)live_v, (unsigned)live_v, hint);
             }
             cdraw_text((uint16_t)(u->scan_lx0 + 6U), ty,
                        (uint16_t)(u->scan_lx1 - u->scan_lx0 - 10U), u->fsize, buf,
@@ -940,26 +1077,28 @@ static void cheat_draw_scan_input_bar(const cheat_ui_t *u)
 
 static void cheat_draw_tab_scan(const cheat_ui_t *u)
 {
-    static const char *const flt_zh[6] = {
-        "\xBE\xAB\xC8\xB7=\xD6\xB5", "\xD6\xB5/\xD6\xB5-1", "\xC5\xC4\xBF\xEC\xD5\xD5",
-        "\xB1\xE4\xD0\xA1<",         "\xB1\xE4\xB4\xF3>",   "\xB2\xBB\xB1\xE4=="
+    static const char *const flt_zh[7] = {
+        "\xD6\xC7\xC4\xDC\xCB\xD1\xD6\xB5", "\xBE\xAB\xC8\xB7=\xD4\xAD\xD6\xB5", "\xC5\xC4\xD0\xC2\xBF\xEC\xD5\xD5",
+        "\xBC\xF5" "1(-1)",                 "\xB1\xE4\xD0\xA1 <",                "\xB1\xE4\xB4\xF3 >",
+        "\xB2\xBB\xB1\xE4 =="
     };
-    static const char *const flt_en[6] = {
-        "=VAL", "V/V-1", "SNAP", "DEC<", "INC>", "SAME"
+    static const char *const flt_en[7] = {
+        "SMART=N", "RAW==N", "SNAP", "-1", "DEC<", "INC>", "SAME"
     };
     uint8_t i;
 
     cheat_draw_scan_input_bar(u);
     cheat_draw_keypad(u->rc_key, u->fsize, (uint8_t)(!s_scan_hex_mode), 0U);
 
-    for (i = 0; i < 6U; i++)
+    for (i = 0; i < 7U; i++)
     {
+        uint16_t bg = (i == 0U) ? CCOL_BTN_GREEN
+                    : ((i == 3U) ? CCOL_TAB_CODE_ACT
+                    : ((i < 3U) ? CCOL_TAB_SCAN_ACT : CCOL_BTN_FLT));
+        uint16_t fg = (i == 0U || i == 3U) ? CCOL_TXT_GOLD : CCOL_TXT_MAIN;
         cdraw_btn(&u->rc_flt[i],
                   (g_nes_font_avail && u->fsize == 16U) ? flt_zh[i] : flt_en[i],
-                  (i < 2U) ? CCOL_TAB_SCAN_ACT : CCOL_BTN_FLT,
-                  CCOL_BORDER,
-                  (i == 1U) ? CCOL_TXT_GOLD : CCOL_TXT_MAIN,
-                  u->fsize);
+                  bg, (i == 0U) ? CCOL_TXT_GREEN : CCOL_BORDER, fg, u->fsize);
     }
 
     cheat_draw_scan_list_and_footer(u);
@@ -1123,8 +1262,8 @@ static void cheat_draw_code_list(const cheat_ui_t *u)
                            (uint16_t)(ry0 + (ry1 - ry0 + 1U - u->fsize) / 2U),
                            (uint16_t)(u->code_lx1 - u->code_lx0 - 12U), u->fsize,
                            (g_nes_font_avail && u->fsize == 16U)
-                               ? "\xD4\xDD\xCE\xDE\xCA\xFD\xCC\xF5\xBD\xF0\xCA\xD6\xD6\xB8,\xBF\xC9\xD4\xDA\xC9\xCF\xB7\xBD\xCA\xE4\xC8\xEB\xBB\xF2\xB4\xD3\xC4\xDA\xB4\xE6\xCB\xD1\xCB\xF7\xCC\xED\xBC\xD3"
-                               : "No active cheats. Add above or from RAM Scan!",
+                               ? "\xD4\xDD\xCE\xDE\xCA\xFD\xCC\xF5\xBD\xF0\xCA\xD6\xD6\xB8,\xBF\xC9\xB5\xE3[\xBE\xAD\xB5\xE4\xD4\xA4\xC9\xE8]\xBB\xF2\xCA\xE4\xC8\xEB\xCC\xED\xBC\xD3"
+                               : "No cheats yet. Tap [PRESET] or add above!",
                            CCOL_TXT_DIM);
             }
         }
@@ -1139,16 +1278,20 @@ static void cheat_draw_tab_code(const cheat_ui_t *u)
     cdraw_btn(&u->rc_code_add,
               (g_nes_font_avail && u->fsize == 16U)
                   ? ((s_code_op == CHEAT_OP_ONCE_1B) ? "\xB5\xA5\xB4\xCE\xD0\xB4" : "\xCC\xED\xBC\xD3/\xB8\xFC\xD0\xC2\xBD\xF0\xCA\xD6\xD6\xB8")
-                  : ((s_code_op == CHEAT_OP_ONCE_1B) ? "WRITE ONCE" : "+ ADD / LOCK"),
+                  : ((s_code_op == CHEAT_OP_ONCE_1B) ? "ONCE" : "+ ADD/LOCK"),
               (s_code_op == CHEAT_OP_ONCE_1B) ? CCOL_BTN_AMBER : CCOL_BTN_GREEN,
               CCOL_TXT_MAIN, CCOL_TXT_MAIN, u->fsize);
+
+    cdraw_btn(&u->rc_code_preset,
+              (g_nes_font_avail && u->fsize == 16U) ? "\xBE\xAD\xB5\xE4\xD4\xA4\xC9\xE8" : "PRESET",
+              CCOL_TAB_CODE_ACT, CCOL_TXT_GOLD, CCOL_TXT_GOLD, u->fsize);
 
     cdraw_btn(&u->rc_code_all,
               (g_nes_font_avail && u->fsize == 16U) ? "\xC8\xAB\xBF\xAA\xB9\xD8" : "ALL",
               CCOL_BTN_IDLE, CCOL_BORDER, CCOL_TXT_CYAN, u->fsize);
 
     cdraw_btn(&u->rc_code_clr,
-              (g_nes_font_avail && u->fsize == 16U) ? "\xC8\xAB\xC7\xE5\xBF\xD5" : "CLEAR",
+              (g_nes_font_avail && u->fsize == 16U) ? "\xC8\xAB\xC7\xE5\xBF\xD5" : "CLR",
               CCOL_BTN_CLOSE, CCOL_BORDER, CCOL_TXT_MAIN, u->fsize);
 
     cheat_draw_code_list(u);
@@ -1178,6 +1321,12 @@ static void cheat_draw_all(const cheat_ui_t *u)
 static void cheat_wait_touch_release(void)
 {
     uint16_t guard = 0;
+    uint8_t  k;
+    /* Flush gt9xxx_scan 10-call internal throttle so real I2C status is sampled immediately */
+    for (k = 0; k < 10U; k++)
+    {
+        tp_dev.scan(0);
+    }
     while (guard < 250U)
     {
         tp_dev.scan(0);
@@ -1202,11 +1351,16 @@ void nes_cheat_open_dialog(void)
     lcd_set_window(0, 0, lcddev.width, lcddev.height);
     cheat_wait_touch_release();
 
-    /* Initialize baseline 10KB RAM snapshot automatically on first open for this ROM */
     if (!s_scan_ready)
     {
         scan_reset_all();
     }
+    else
+    {
+        /* Refresh priority sort using live RAM vs last snapshot so changed addresses jump to #1! */
+        scan_rebuild_display_order(1U);
+    }
+
     s_toast_msg[0]     = '\0';
     s_scan_input_fresh = 1U;
     s_code_fresh       = 1U;
@@ -1232,7 +1386,6 @@ void nes_cheat_open_dialog(void)
                 uint8_t  i;
                 touch_down = 1U;
 
-                /* 1. Top Navigation Bar: [内存搜索] | [金手指码] | [返回游戏] */
                 if (crect_hit(&ui.rc_close, tx, ty))
                 {
                     break;
@@ -1259,7 +1412,7 @@ void nes_cheat_open_dialog(void)
                     continue;
                 }
 
-                /* 2. Tab 1: 6502 RAM Value Scanner */
+                /* Tab 1: Smart 6502 RAM Value Scanner */
                 if (s_cur_tab == 0U)
                 {
                     uint8_t handled = 0U;
@@ -1308,12 +1461,12 @@ void nes_cheat_open_dialog(void)
                                     s_scan_input = (nv > 255UL) ? 255UL : nv;
                                 }
                             }
-                            else if (i == 16U) /* Backspace */
+                            else if (i == 16U)
                             {
                                 s_scan_input       = s_scan_hex_mode ? (s_scan_input >> 4) : (s_scan_input / 10UL);
                                 s_scan_input_fresh = 0U;
                             }
-                            else /* Clear */
+                            else
                             {
                                 s_scan_input       = 0UL;
                                 s_scan_input_fresh = 1U;
@@ -1326,8 +1479,8 @@ void nes_cheat_open_dialog(void)
                     }
                     if (handled) continue;
 
-                    /* 6 Filter Buttons */
-                    for (i = 0; i < 6U; i++)
+                    /* 7 Filter Buttons */
+                    for (i = 0; i < 7U; i++)
                     {
                         if (crect_hit(&ui.rc_flt[i], tx, ty))
                         {
@@ -1366,7 +1519,7 @@ void nes_cheat_open_dialog(void)
                         ty >= ui.scan_ly0 && ty < (uint16_t)(ui.scan_ly0 + ui.scan_rows * ui.scan_row_h))
                     {
                         uint16_t row  = (uint16_t)((ty - ui.scan_ly0) / ui.scan_row_h);
-                        uint16_t lidx = scan_nth_candidate_idx((uint16_t)(s_scan_page_top + row));
+                        uint16_t lidx = scan_get_display_idx((uint16_t)(s_scan_page_top + row));
                         if (lidx != 0xFFFFU)
                         {
                             s_sel_addr         = scan_idx_to_addr(lidx);
@@ -1418,7 +1571,7 @@ void nes_cheat_open_dialog(void)
                         continue;
                     }
                 }
-                /* 3. Tab 2: VirtuaNES Cheat Code Builder & 16-Slot Manager */
+                /* Tab 2: VirtuaNES Cheat Code Builder, Classic Presets & 16-Slot Manager */
                 else
                 {
                     uint8_t  handled = 0U;
@@ -1474,7 +1627,6 @@ void nes_cheat_open_dialog(void)
                                         s_code_addr = (uint16_t)((s_code_addr << 4) | i);
                                         s_code_digits++;
                                     }
-                                    /* Auto-advance to Value field after 4 address hex digits! */
                                     if (s_code_digits >= 4U)
                                     {
                                         s_code_focus  = 1U;
@@ -1496,13 +1648,13 @@ void nes_cheat_open_dialog(void)
                                     }
                                 }
                             }
-                            else if (i == 16U) /* Backspace */
+                            else if (i == 16U)
                             {
                                 if (s_code_focus == 0U) s_code_addr >>= 4;
                                 else                    s_code_val  >>= 4;
                                 s_code_fresh = 0U;
                             }
-                            else /* Clear */
+                            else
                             {
                                 if (s_code_focus == 0U) s_code_addr = 0U;
                                 else                    s_code_val  = 0U;
@@ -1515,6 +1667,21 @@ void nes_cheat_open_dialog(void)
                         }
                     }
                     if (handled) continue;
+
+                    /* [经典预设] Cycle classic FC cheats into editor fields */
+                    if (crect_hit(&ui.rc_code_preset, tx, ty))
+                    {
+                        const nes_preset_t *pr = &s_presets[s_preset_idx];
+                        s_code_addr  = pr->addr;
+                        s_code_op    = pr->op;
+                        s_code_val   = pr->val;
+                        s_code_fresh = 1U;
+                        strcpy(s_toast_msg, (g_nes_font_avail && ui.fsize == 16U) ? pr->name_zh : pr->name_en);
+                        s_toast_col  = CCOL_TXT_GOLD;
+                        s_preset_idx = (uint8_t)((s_preset_idx + 1U) % NES_PRESET_COUNT);
+                        cheat_draw_tab_code(&ui);
+                        continue;
+                    }
 
                     /* [+ 添加/更新金手指] or [单次写] */
                     if (crect_hit(&ui.rc_code_add, tx, ty))
@@ -1546,7 +1713,6 @@ void nes_cheat_open_dialog(void)
                         continue;
                     }
 
-                    /* [全开关] Toggle all slots ON/OFF */
                     if (crect_hit(&ui.rc_code_all, tx, ty))
                     {
                         uint8_t target_en = (s_active_cheat_cnt == 0U) ? 1U : 0U;
@@ -1560,7 +1726,6 @@ void nes_cheat_open_dialog(void)
                         continue;
                     }
 
-                    /* [全清空] Clear all cheat slots */
                     if (crect_hit(&ui.rc_code_clr, tx, ty))
                     {
                         s_cheat_cnt        = 0;
@@ -1572,7 +1737,6 @@ void nes_cheat_open_dialog(void)
                         continue;
                     }
 
-                    /* Pagination */
                     if (crect_hit(&ui.rc_code_prev, tx, ty))
                     {
                         s_code_page_top = (s_code_page_top >= ui.code_rows)
@@ -1590,7 +1754,6 @@ void nes_cheat_open_dialog(void)
                         continue;
                     }
 
-                    /* Tap on Cheat Slot Row: Left/Center toggles ON/OFF + loads fields; Right [删] deletes */
                     if (tx >= ui.code_lx0 && tx <= ui.code_lx1 &&
                         ty >= ui.code_ly0 && ty < (uint16_t)(ui.code_ly0 + ui.code_rows * ui.code_row_h))
                     {
@@ -1600,7 +1763,6 @@ void nes_cheat_open_dialog(void)
                         {
                             if (tx >= (uint16_t)(ui.code_lx1 - del_w))
                             {
-                                /* Delete slot */
                                 uint8_t k;
                                 for (k = idx; k + 1U < s_cheat_cnt; k++)
                                 {
@@ -1615,7 +1777,6 @@ void nes_cheat_open_dialog(void)
                             }
                             else
                             {
-                                /* Toggle slot & load into top editor for quick value tweak */
                                 s_cheats[idx].enabled = (uint8_t)(!s_cheats[idx].enabled);
                                 s_code_addr  = s_cheats[idx].addr;
                                 s_code_op    = s_cheats[idx].op;
