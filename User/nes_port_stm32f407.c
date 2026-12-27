@@ -460,48 +460,46 @@ static void vpad_setup_and_draw(void)
     {
         /* =====================================================================
          * Primary Eye-Comfort Target: 480x800 Native Portrait (4.3" NT35510 0x5510)
-         * - Top Subtle Bar : 480x20  (y = 0..19, muted non-glare status strip)
-         * - Game Viewport  : 480x480 (y = 20..499, PURE 2x2 INTEGER PIXEL SCALING!
-         *                             100% aligned with NT35510 vertical gate scan
-         *                             & symmetric left/right eye TN viewing cone!)
-         * - Controller Deck: 480x300 (y = 500..799, GameBoy-style bottom deck with
-         *                             192x192 / 22.5mm D-Pad & 82px round B/A buttons!)
+         * - Game Viewport  : 256x240 UNSCALED 1:1 NATIVE ASPECT RATIO (x=112..367, y=104..343)
+         *                    Zero scaling, zero cropping, full 60FPS silky-smooth output!
+         * - Controller Deck: 480x360 (y = 440..799, GameBoy-style bottom deck with
+         *                    196x196 / 23mm D-Pad & 84px round B/A buttons!)
          * ===================================================================== */
-        s_scale_mode       = 1;     /* Pure 2x2 integer upscale (240x2 = 480, 240x2 = 480) */
-        s_win_w            = 480;
-        s_win_h            = 480;
-        s_nes_xoff         = 8;     /* Standard 8px overscan trim -> exact 240*2 = 480px */
-        s_scr_xoff         = 0;
-        s_nes_yoff         = 20;
+        s_scale_mode       = 0;     /* 1:1 Unscaled native 256x240 (16:15 original ratio!) */
+        s_win_w            = 256;
+        s_win_h            = 240;
+        s_nes_xoff         = 0;     /* Zero horizontal crop: full 256x240 native pixels */
+        s_scr_xoff         = (uint16_t)((lcddev.width - s_win_w) / 2U); /* 112 */
+        s_nes_yoff         = 104;
 
         s_vp.enabled       = 1;
         s_vp.portrait_deck = 1;
-        s_vp.deck_y        = 500;
+        s_vp.deck_y        = 440;
         s_vp.left_w        = 240;
         s_vp.right_x       = 240;
         s_vp.fsize         = 16;
 
-        /* Top Utility Row of Bottom Deck (y = 508..544): 5 buttons across 480px */
-        s_vp.rc_exit       = (vrect_t){   6, 508,  79, 544 };
-        s_vp.rc_vol        = (vrect_t){  85, 508, 168, 544 };
-        s_vp.rc_dmode      = (vrect_t){ 174, 508, 285, 544 };
-        s_vp.rc_select     = (vrect_t){ 291, 508, 380, 544 };
-        s_vp.rc_start      = (vrect_t){ 386, 508, 473, 544 };
+        /* Top Utility Row of Bottom Deck (y = 452..492): 5 buttons across 480px */
+        s_vp.rc_exit       = (vrect_t){   6, 452,  79, 492 };
+        s_vp.rc_vol        = (vrect_t){  85, 452, 168, 492 };
+        s_vp.rc_dmode      = (vrect_t){ 174, 452, 285, 492 };
+        s_vp.rc_select     = (vrect_t){ 291, 452, 380, 492 };
+        s_vp.rc_start      = (vrect_t){ 386, 452, 473, 492 };
 
-        /* Giant 192x192 px (22.5mm x 22.5mm, 64px wide arms) Anti-Mispress Cross D-Pad */
-        s_vp.dpad_cx       = 110;
-        s_vp.dpad_cy       = 674;
+        /* Giant 196x196 px (23mm x 23mm, 64px wide arms) Anti-Mispress Cross D-Pad */
+        s_vp.dpad_cx       = 112;
+        s_vp.dpad_cy       = 646;
         s_vp.dpad_arm      = 32;
-        s_vp.dpad_len      = 96;
+        s_vp.dpad_len      = 98;
         s_vp.dpad_dead     = 23;
-        s_vp.dpad_hit_r    = 118;
+        s_vp.dpad_hit_r    = 120;
 
         /* Bottom-Right Arcade Cluster (x = 240..479, 240px spacious width!) */
-        s_vp.rc_tb         = (vrect_t){ 266, 558, 357, 602 };
-        s_vp.rc_ta         = (vrect_t){ 375, 558, 466, 602 };
-        s_vp.rc_b          = (vrect_t){ 262, 654, 343, 735 };  /* 82x82 (9.6mm) round B */
-        s_vp.rc_a          = (vrect_t){ 384, 616, 465, 697 };  /* 82x82 (9.6mm) round A */
-        s_vp.rc_ab         = (vrect_t){ 274, 748, 466, 792 };  /* Wide 193x45 [A + B] bar */
+        s_vp.rc_tb         = (vrect_t){ 266, 516, 357, 564 };
+        s_vp.rc_ta         = (vrect_t){ 375, 516, 466, 564 };
+        s_vp.rc_b          = (vrect_t){ 262, 626, 345, 709 };  /* 84x84 (9.8mm) round B */
+        s_vp.rc_a          = (vrect_t){ 382, 586, 465, 669 };  /* 84x84 (9.8mm) round A */
+        s_vp.rc_ab         = (vrect_t){ 274, 730, 466, 778 };  /* Wide 193x49 [A + B] bar */
     }
     else if (lcddev.width >= 700U && lcddev.height >= 480U)
     {
@@ -613,13 +611,29 @@ static void vpad_setup_and_draw(void)
 
     if (s_vp.portrait_deck)
     {
-        /* Top muted status header (y = 0..19) + Bottom 480x300 GameBoy controller deck (y = 500..799) */
+        /* Upper retro GameBoy CRT bezel around native 1:1 256x240 viewport + Bottom 480x360 controller deck */
         char top_info[64];
         const char *aud_tag = (g_audio_codec_type == AUDIO_CODEC_WM8978) ? "WM8978G"
                             : ((g_audio_codec_type == AUDIO_CODEC_ES8388) ? "ES8388" : "MUTE");
-        lcd_fill(0, 0, (uint16_t)(lcddev.width - 1U), (uint16_t)(s_nes_yoff - 1U), 0x0841U);
-        snprintf(top_info, sizeof(top_info), "MAP:%03d  AUDIO:%s  2x PIXEL-PERFECT PORTRAIT", MapperNo, aud_tag);
-        lcd_show_string(10, 4, (uint16_t)(lcddev.width - 20U), 12, 12, top_info, 0x7BEF);
+        uint16_t bz_x0 = (uint16_t)(s_scr_xoff - 20U);
+        uint16_t bz_y0 = (uint16_t)(s_nes_yoff - 22U);
+        uint16_t bz_x1 = (uint16_t)(s_scr_xoff + s_win_w + 19U);
+        uint16_t bz_y1 = (uint16_t)(s_nes_yoff + s_win_h + 29U);
+
+        /* Subtle dark ambient surround above controller deck */
+        lcd_fill(0, 0, (uint16_t)(lcddev.width - 1U), (uint16_t)(s_vp.deck_y - 1U), 0x0841U);
+        snprintf(top_info, sizeof(top_info), "MAP:%03d   AUDIO:%s   1:1 NATIVE 256x240 (60FPS)", MapperNo, aud_tag);
+        lcd_show_string(72, 26, (uint16_t)(lcddev.width - 80U), 12, 12, top_info, 0x7BEF);
+
+        /* Matte dark GameBoy screen bezel framing the unscaled 256x240 CRT window */
+        lcd_fill(bz_x0, bz_y0, bz_x1, bz_y1, 0x10A2U);
+        lcd_draw_rectangle(bz_x0, bz_y0, bz_x1, bz_y1, 0x39E7U);
+        lcd_fill(s_scr_xoff, s_nes_yoff, (uint16_t)(s_scr_xoff + s_win_w - 1U),
+                 (uint16_t)(s_nes_yoff + s_win_h - 1U), BLACK);
+        lcd_draw_rectangle((uint16_t)(s_scr_xoff - 1U), (uint16_t)(s_nes_yoff - 1U),
+                           (uint16_t)(s_scr_xoff + s_win_w), (uint16_t)(s_nes_yoff + s_win_h), 0x2945U);
+        lcd_show_string((uint16_t)(s_scr_xoff + 44U), (uint16_t)(s_nes_yoff + s_win_h + 9U),
+                        200, 12, 12, "NINTENDO FAMICOM  1:1", 0x632CU);
 
         lcd_fill(0, s_vp.deck_y, (uint16_t)(lcddev.width - 1U), (uint16_t)(lcddev.height - 1U), VPAD_COL_GRIP_BG);
         lcd_draw_line(0, s_vp.deck_y, (uint16_t)(lcddev.width - 1U), s_vp.deck_y, VPAD_COL_DIVIDER);
@@ -881,7 +895,7 @@ static uint8_t vpad_poll_and_render(uint8_t *out_exit_req)
 
         /* 2. Giant Anti-Mispress Cross D-Pad (Left Zone) */
         if (tx < (uint16_t)(s_vp.left_w + 18U) &&
-            (!s_vp.portrait_deck || ty >= 548U) &&
+            (!s_vp.portrait_deck || ty >= (uint16_t)(s_vp.rc_exit.y1 + 4U)) &&
             adx <= s_vp.dpad_hit_r && ady <= s_vp.dpad_hit_r)
         {
             int16_t major = (adx >= ady) ? adx : ady;

@@ -46,7 +46,7 @@ extern "C" {
  *        2 = 20 FPS (recommended for 168MHz MCU sharing FSMC bus between SRAM and LCD)
  */
 #ifndef NES_SKIP_FRAME
-#define NES_SKIP_FRAME                  1
+#define NES_SKIP_FRAME                  0
 #endif
 
 /**
