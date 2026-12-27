@@ -66,11 +66,15 @@ DRESULT disk_read(BYTE pdrv, BYTE *buff, DWORD sector, UINT count)
             break;
 
         case EX_FLASH:
-            for (; count > 0; count--)
+            while (count > 0)
             {
-                norflash_read(buff, SPI_FLASH_FATFS_BASE + sector * SPI_FLASH_SECTOR_SIZE, SPI_FLASH_SECTOR_SIZE);
-                sector++;
-                buff += SPI_FLASH_SECTOR_SIZE;
+                /* Burst up to 64 sectors (32KB) per CS assertion for 21MHz SPI1 fast ROM loading */
+                UINT chunk_sec = (count > 64U) ? 64U : count;
+                uint16_t chunk_bytes = (uint16_t)(chunk_sec * SPI_FLASH_SECTOR_SIZE);
+                norflash_read(buff, SPI_FLASH_FATFS_BASE + sector * SPI_FLASH_SECTOR_SIZE, chunk_bytes);
+                sector += chunk_sec;
+                buff   += chunk_bytes;
+                count  -= chunk_sec;
             }
             res = 0;
             break;

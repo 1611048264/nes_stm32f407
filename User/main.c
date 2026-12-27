@@ -96,15 +96,40 @@ int main(void)
     my_mem_init(SRAMCCM);
     my_mem_init(SRAMEX);
 
-    /* Mount FatFs drives (0: SD Card, 1: W25Q128 SPI Flash) */
+    /* Mount FatFs drives (0: SD Card, 1: Onboard W25Q128 12MB SPI Flash partition) */
     exfuns_init();
     if (sd_init() == 0 && f_mount(fs[0], "0:", 1) == FR_OK)
     {
         g_nes_sd_mounted = 1;
     }
-    if (f_mount(fs[1], "1:", 1) == FR_OK)
+
+    if (g_norflash_type != 0x0000U && g_norflash_type != 0xFFFFU)
     {
-        g_nes_flash_mounted = 1;
+        uint32_t fls_tot = 0, fls_free = 0;
+        FRESULT fres = f_mount(fs[1], "1:", 1);
+
+        if (fres == FR_NO_FILESYSTEM)
+        {
+            /* Auto-format first 12MB of W25Q128 (preserves 12MB..16MB GBK font partition!) */
+            void *mkfs_buf = mymalloc(SRAMIN, 4096);
+            lcd_show_string(10, 64, lcddev.width - 20, 16, 16, "Formatting Onboard SPI Flash (1:)...", 0xFFE0);
+            if (mkfs_buf != NULL)
+            {
+                if (f_mkfs("1:", NULL, mkfs_buf, 4096) == FR_OK)
+                {
+                    f_setlabel((const TCHAR *)"1:ALIENTEK");
+                    fres = f_mount(fs[1], "1:", 1);
+                }
+                myfree(SRAMIN, mkfs_buf);
+            }
+        }
+
+        if (fres == FR_OK && exfuns_get_free((uint8_t *)"1:", &fls_tot, &fls_free) == 0)
+        {
+            g_nes_flash_mounted = 1;
+            g_nes_flash_free_kb = fls_free;
+            f_mkdir("1:/NES");  /* Ensure default 1:/NES folder exists on SPI Flash */
+        }
     }
 
     /* Optional GBK Chinese font check (gracefully falls back to built-in ASCII if missing) */
@@ -140,10 +165,12 @@ int main(void)
 
     printf("\r\n========================================\r\n");
     printf(" STM32F407 Pure NES Console Ready!\r\n");
-    printf(" LCD ID: 0x%04X (%ux%u Landscape) | Touch:%s | Font:%u | SD:%u\r\n",
+    printf(" LCD ID: 0x%04X (%ux%u Landscape) | Touch:%s\r\n",
            lcddev.id, lcddev.width, lcddev.height,
-           (tp_dev.touchtype & 0x80U) ? "CTP" : "RTP",
-           g_nes_font_avail, g_nes_sd_mounted);
+           (tp_dev.touchtype & 0x80U) ? "CTP" : "RTP");
+    printf(" Storage -> SD(0:):%u | SPI-Flash(1:, ID=0x%04X):%u (%lu KB free) | Font:%u\r\n",
+           g_nes_sd_mounted, (unsigned)g_norflash_type,
+           g_nes_flash_mounted, (unsigned long)g_nes_flash_free_kb, g_nes_font_avail);
     printf("========================================\r\n");
 
     /* Enter NES Console Game Launcher */

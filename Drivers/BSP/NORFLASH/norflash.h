@@ -1,27 +1,27 @@
 /**
  ****************************************************************************************************
  * @file        norflash.h
- * @author      ÕýµãÔ­×ÓÍÅ¶Ó(ALIENTEK)
+ * @author      æ­£ç‚¹åŽŸå­å›¢é˜Ÿ(ALIENTEK)
  * @version     V1.1
  * @date        2022-12-27
- * @brief       NOR FLASH(25QXX) Çý¶¯´úÂë
- * @license     Copyright (c) 2022-2032, ¹ãÖÝÊÐÐÇÒíµç×Ó¿Æ¼¼ÓÐÏÞ¹«Ë¾
+ * @brief       NOR FLASH(25QXX) é©±åŠ¨ä»£ç 
+ * @license     Copyright (c) 2022-2032, å¹¿å·žå¸‚æ˜Ÿç¿¼ç”µå­ç§‘æŠ€æœ‰é™å…¬å¸
  ****************************************************************************************************
  * @attention
  *
- * ÊµÑéÆ½Ì¨:ÕýµãÔ­×Ó STM32F407¿ª·¢°å
- * ÔÚÏßÊÓÆµ:www.yuanzige.com
- * ¼¼ÊõÂÛÌ³:www.openedv.com
- * ¹«Ë¾ÍøÖ·:www.alientek.com
- * ¹ºÂòµØÖ·:openedv.taobao.com
+ * å®žéªŒå¹³å°:æ­£ç‚¹åŽŸå­ STM32F407å¼€å‘æ¿
+ * åœ¨çº¿è§†é¢‘:www.yuanzige.com
+ * æŠ€æœ¯è®ºå›:www.openedv.com
+ * å…¬å¸ç½‘å€:www.alientek.com
+ * è´­ä¹°åœ°å€:openedv.taobao.com
  *
- * ÐÞ¸ÄËµÃ÷
+ * ä¿®æ”¹è¯´æ˜Ž
  * V1.0 20200424
- * µÚÒ»´Î·¢²¼
+ * ç¬¬ä¸€æ¬¡å‘å¸ƒ
  * V1.1 20221227
- * 1£¬½«g_norflash_buf¸Ä³ÉÄÚ´æ¹ÜÀíÐÎÊ½
- * 2£¬norflash_writeº¯Êý,Ìí¼ÓOSÏà¹ØÏÞÖÆ,±ÜÃâÐ´Èë³ö´í
- * 2£¬norflash_readº¯Êý,Ìí¼ÓOSÏà¹ØÏÞÖÆ,±ÜÃâ¶ÁÈ¡³ö´í
+ * 1ï¼Œå°†g_norflash_bufæ”¹æˆå†…å­˜ç®¡ç†å½¢å¼
+ * 2ï¼Œnorflash_writeå‡½æ•°,æ·»åŠ OSç›¸å…³é™åˆ¶,é¿å…å†™å…¥å‡ºé”™
+ * 2ï¼Œnorflash_readå‡½æ•°,æ·»åŠ OSç›¸å…³é™åˆ¶,é¿å…è¯»å–å‡ºé”™
  *
  ****************************************************************************************************
  */
@@ -33,33 +33,33 @@
 
 
 /******************************************************************************************/
-/* NORFLASH Æ¬Ñ¡ Òý½Å ¶¨Òå */
+/* NORFLASH ç‰‡é€‰ å¼•è„š å®šä¹‰ */
 
 #define NORFLASH_CS_GPIO_PORT           GPIOB
 #define NORFLASH_CS_GPIO_PIN            SYS_GPIO_PIN14
-#define NORFLASH_CS_GPIO_CLK_ENABLE()   do{ RCC->AHB1ENR |= 1 << 1; }while(0)   /* PB¿ÚÊ±ÖÓÊ¹ÄÜ */
+#define NORFLASH_CS_GPIO_CLK_ENABLE()   do{ RCC->AHB1ENR |= 1 << 1; }while(0)   /* PBå£æ—¶é’Ÿä½¿èƒ½ */
 
 /******************************************************************************************/
 
-/* NORFLASH Æ¬Ñ¡ÐÅºÅ */
+/* NORFLASH ç‰‡é€‰ä¿¡å· */
 #define NORFLASH_CS(x)      sys_gpio_pin_set(NORFLASH_CS_GPIO_PORT, NORFLASH_CS_GPIO_PIN, x)
 
 
-/* FLASHÐ¾Æ¬ÁÐ±í */
-#define W25Q80      0XEF13          /* W25Q80   Ð¾Æ¬ID */
-#define W25Q16      0XEF14          /* W25Q16   Ð¾Æ¬ID */
-#define W25Q32      0XEF15          /* W25Q32   Ð¾Æ¬ID */
-#define W25Q64      0XEF16          /* W25Q64   Ð¾Æ¬ID */
-#define W25Q128     0XEF17          /* W25Q128  Ð¾Æ¬ID */
-#define W25Q256     0XEF18          /* W25Q256  Ð¾Æ¬ID */
-#define BY25Q64     0X6816          /* BY25Q64  Ð¾Æ¬ID */
-#define BY25Q128    0X6817          /* BY25Q128 Ð¾Æ¬ID */
-#define NM25Q64     0X5216          /* NM25Q64  Ð¾Æ¬ID */
-#define NM25Q128    0X5217          /* NM25Q128 Ð¾Æ¬ID */
+/* FLASHèŠ¯ç‰‡åˆ—è¡¨ */
+#define W25Q80      0XEF13          /* W25Q80   èŠ¯ç‰‡ID */
+#define W25Q16      0XEF14          /* W25Q16   èŠ¯ç‰‡ID */
+#define W25Q32      0XEF15          /* W25Q32   èŠ¯ç‰‡ID */
+#define W25Q64      0XEF16          /* W25Q64   èŠ¯ç‰‡ID */
+#define W25Q128     0XEF17          /* W25Q128  èŠ¯ç‰‡ID */
+#define W25Q256     0XEF18          /* W25Q256  èŠ¯ç‰‡ID */
+#define BY25Q64     0X6816          /* BY25Q64  èŠ¯ç‰‡ID */
+#define BY25Q128    0X6817          /* BY25Q128 èŠ¯ç‰‡ID */
+#define NM25Q64     0X5216          /* NM25Q64  èŠ¯ç‰‡ID */
+#define NM25Q128    0X5217          /* NM25Q128 èŠ¯ç‰‡ID */
 
-extern uint16_t norflash_TYPE;      /* ¶¨ÒåFLASHÐ¾Æ¬ÐÍºÅ */
+extern uint16_t norflash_TYPE;      /* å®šä¹‰FLASHèŠ¯ç‰‡åž‹å· */
  
-/* Ö¸Áî±í */
+/* æŒ‡ä»¤è¡¨ */
 #define FLASH_WriteEnable           0x06 
 #define FLASH_WriteDisable          0x04 
 #define FLASH_ReadStatusReg1        0x05 
@@ -88,23 +88,24 @@ extern uint16_t norflash_TYPE;      /* ¶¨ÒåFLASHÐ¾Æ¬ÐÍºÅ */
 #define FLASH_EnterQPIMode          0x38
 #define FLASH_ExitQPIMode           0xFF
 
-/* ¾²Ì¬º¯Êý */
-static void norflash_wait_busy(void);               /* µÈ´ý¿ÕÏÐ */
-static void norflash_send_address(uint32_t address);/* ·¢ËÍµØÖ· */
-static void norflash_write_page(uint8_t *pbuf, uint32_t addr, uint16_t datalen);    /* Ð´Èëpage */
-static void norflash_write_nocheck(uint8_t *pbuf, uint32_t addr, uint16_t datalen); /* Ð´flash,²»´ø²Á³ý */
+/* é™æ€å‡½æ•° */
+static void norflash_wait_busy(void);               /* ç­‰å¾…ç©ºé—² */
+static void norflash_send_address(uint32_t address);/* å‘é€åœ°å€ */
+static void norflash_write_page(uint8_t *pbuf, uint32_t addr, uint16_t datalen);    /* å†™å…¥page */
+static void norflash_write_nocheck(uint8_t *pbuf, uint32_t addr, uint16_t datalen); /* å†™flash,ä¸å¸¦æ“¦é™¤ */
 
-/* ÆÕÍ¨º¯Êý */
-void norflash_init(void);                   /* ³õÊ¼»¯25QXX */
-uint16_t norflash_read_id(void);            /* ¶ÁÈ¡FLASH ID */
-void norflash_write_enable(void);           /* Ð´Ê¹ÄÜ */
-uint8_t norflash_read_sr(uint8_t regno);    /* ¶ÁÈ¡×´Ì¬¼Ä´æÆ÷ */
-void norflash_write_sr(uint8_t regno,uint8_t sr);   /* Ð´×´Ì¬¼Ä´æÆ÷ */
+/* æ™®é€šå‡½æ•° */
+extern uint16_t g_norflash_type;            /* å½“å‰æ£€æµ‹åˆ°çš„SPI NOR FLASHèŠ¯ç‰‡ID */
+void norflash_init(void);                   /* åˆå§‹åŒ–25QXX */
+uint16_t norflash_read_id(void);            /* è¯»å–FLASH ID */
+void norflash_write_enable(void);           /* å†™ä½¿èƒ½ */
+uint8_t norflash_read_sr(uint8_t regno);    /* è¯»å–çŠ¶æ€å¯„å­˜å™¨ */
+void norflash_write_sr(uint8_t regno,uint8_t sr);   /* å†™çŠ¶æ€å¯„å­˜å™¨ */
 
-void norflash_erase_chip(void);             /* ÕûÆ¬²Á³ý */
-void norflash_erase_sector(uint32_t saddr); /* ÉÈÇø²Á³ý */
-void norflash_read(uint8_t *pbuf, uint32_t addr, uint16_t datalen);     /* ¶ÁÈ¡flash */
-void norflash_write(uint8_t *pbuf, uint32_t addr, uint16_t datalen);    /* Ð´Èëflash */
+void norflash_erase_chip(void);             /* æ•´ç‰‡æ“¦é™¤ */
+void norflash_erase_sector(uint32_t saddr); /* æ‰‡åŒºæ“¦é™¤ */
+void norflash_read(uint8_t *pbuf, uint32_t addr, uint16_t datalen);     /* è¯»å–flash */
+void norflash_write(uint8_t *pbuf, uint32_t addr, uint16_t datalen);    /* å†™å…¥flash */
 
 #endif
 
