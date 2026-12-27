@@ -1354,18 +1354,49 @@ static void ui_draw_rom_list(const ui_layout_t *ly)
     }
 }
 
-static void ui_draw_full_screen(const ui_layout_t *ly)
+static void ui_draw_header_bar(const ui_layout_t *ly)
 {
-    const char *title = (lcddev.width >= 700)
+    const char *title = (lcddev.width >= 700U)
                       ? "STM32F407 FC/NES CONSOLE (SD + SPI FLASH)"
-                      : "STM32F407 FC/NES CONSOLE";
-    uint16_t title_w  = (uint16_t)(strlen(title) * (ly->hdr_fsize / 2U));
-    uint16_t title_x  = (lcddev.width > title_w) ? (uint16_t)((lcddev.width - title_w) / 2U) : 6U;
+                      : ((lcddev.width >= 480U) ? "STM32F407 NES CONSOLE" : "F407 NES CONSOLE");
+    uint16_t spd_w  = (lcddev.width >= 480U) ? 108U : 74U;
+    uint16_t bx0    = (uint16_t)(lcddev.width - spd_w - 6U);
+    uint16_t bx1    = (uint16_t)(lcddev.width - 6U);
+    uint16_t by0    = 5U;
+    uint16_t by1    = (uint16_t)(ly->hdr_h - 6U);
+    uint8_t  bfsize = (lcddev.width >= 480U) ? 16U : 12U;
+    uint16_t bbg    = (g_nes_speed_idx > 2U) ? 0x3140U : ((g_nes_speed_idx < 2U) ? 0x1206U : COL_BTN_BG);
+    uint16_t bbdr   = (g_nes_speed_idx > 2U) ? 0xFD20U : ((g_nes_speed_idx < 2U) ? 0x06FFU : COL_TEXT_CYAN);
+    uint16_t bfg    = (g_nes_speed_idx > 2U) ? 0xFFE0U : ((g_nes_speed_idx < 2U) ? 0x7FFFU : COL_TEXT_MAIN);
+    char     spd_str[24];
+    uint16_t tw, tx, ty;
 
     lcd_fill(0, 0, lcddev.width - 1, ly->hdr_h - 1, COL_HEADER_BG);
-    lcd_show_string(title_x, (uint16_t)((ly->hdr_h - ly->hdr_fsize) / 2U),
-                    lcddev.width - 8, ly->hdr_fsize, ly->hdr_fsize, (char *)title, COL_TEXT_MAIN);
+    lcd_show_string(10, (uint16_t)((ly->hdr_h - ly->hdr_fsize) / 2U),
+                    (uint16_t)(bx0 - 14U), ly->hdr_fsize, ly->hdr_fsize, (char *)title, COL_TEXT_MAIN);
 
+    /* Top-Right Live Game Speed Selector Pill: [速度:1.0x] / [SPD:1.0x] */
+    if (g_nes_font_avail && bfsize == 16U)
+    {
+        snprintf(spd_str, sizeof(spd_str), "\xCB\xD9\xB6\xC8:%s", nes_speed_label_short(g_nes_speed_idx));
+    }
+    else
+    {
+        snprintf(spd_str, sizeof(spd_str), "SPD:%s", nes_speed_label_short(g_nes_speed_idx));
+    }
+
+    tw = (uint16_t)(strlen(spd_str) * (bfsize / 2U));
+    tx = (uint16_t)(bx0 + ((spd_w > tw) ? ((spd_w - tw) / 2U) : 2U));
+    ty = (uint16_t)(by0 + ((by1 - by0 + 1U > bfsize) ? ((by1 - by0 + 1U - bfsize) / 2U) : 0U));
+
+    lcd_fill(bx0, by0, bx1, by1, bbg);
+    lcd_draw_rectangle(bx0, by0, bx1, by1, bbdr);
+    ui_draw_text(tx, ty, spd_w, bfsize, spd_str, bfg);
+}
+
+static void ui_draw_full_screen(const ui_layout_t *ly)
+{
+    ui_draw_header_bar(ly);
     ui_draw_status_strip(ly);
     ui_draw_rom_list(ly);
     ui_draw_footer_buttons(ly);
@@ -1604,6 +1635,12 @@ void nes_console_run(void)
                         ui_launch_selected_rom(&ly);
                         last_usb_class = usbx.hdevclass;
                     }
+                }
+                else if (ty < ly.hdr_h && tx >= (uint16_t)(lcddev.width - ((lcddev.width >= 480U) ? 120U : 82U)))
+                {
+                    /* Tap on Top-Right [速度:1.0x / SPD:1.0x] Pill -> Cycle 0.5x..2.0x Game Speed */
+                    nes_speed_cycle_next();
+                    ui_draw_header_bar(&ly);
                 }
                 else if (ty >= ly.hdr_h && ty < ly.list_y)
                 {

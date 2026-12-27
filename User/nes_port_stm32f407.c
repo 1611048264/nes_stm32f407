@@ -46,12 +46,49 @@ static uint16_t         s_win_w         = 480;
 static uint16_t         s_win_h         = 480;
 static uint8_t          s_int_scale     = 2;    /* STRICT uniform integer scale ONLY: 1 (1x1) or 2 (2x2) */
 static uint8_t          s_user_scale    = 2;    /* User-selected integer scale (default 2x, live-togglable 2x <-> 1x) */
-static volatile uint8_t s_dma_tx_done   = 0;
-static volatile uint8_t s_dma_free_idx  = 0;
+uint8_t                 g_nes_speed_idx = 2;    /* 0:0.5x, 1:0.75x, 2:1.0x(default), 3:1.25x, 4:1.5x, 5:2.0x */
+
+/* 6-Step Game Speed Table: 30Hz (0.5x) .. 120Hz (2.0x), exact Q16 resampling step at fixed 22050Hz I2S */
+static const uint16_t   s_speed_pct[NES_SPEED_COUNT] = {    50U,    75U,   100U,   125U,   150U,    200U };
+static const uint32_t   s_speed_q16[NES_SPEED_COUNT] = { 32768U, 49152U, 65536U, 81920U, 98304U, 131072U };
+static const char *const s_speed_lbl[NES_SPEED_COUNT] = { "0.5x", "0.75x", "1.0x", "1.25x", "1.5x", "2.0x" };
+static const uint8_t    s_skip_1x[NES_SPEED_COUNT]   = {     0U,     0U,     0U,     1U,     1U,      2U };
+static const uint8_t    s_skip_2x[NES_SPEED_COUNT]   = {     0U,     1U,     1U,     2U,     2U,      3U };
+
+#define NES_AUDIO_FIFO_SLOTS    4U
 static int16_t         *s_i2s_buf0      = NULL;
 static int16_t         *s_i2s_buf1      = NULL;
+static int16_t         *s_pcm_fifo      = NULL;
+static uint16_t         s_i2s_block_len = 0;
+static volatile uint8_t s_fifo_rd       = 0;
+static volatile uint8_t s_fifo_wr       = 0;
+static volatile uint8_t s_fifo_cnt      = 0;
+static uint16_t         s_stage_fill    = 0;
+static uint32_t         s_rs_phase_q16  = 0;
+static int16_t          s_rs_prev_sample = 0;
 static uint32_t         s_last_framecnt = 0;
 volatile uint16_t       g_nes_fps       = 0;
+
+const char *nes_speed_label_short(uint8_t idx)
+{
+    return s_speed_lbl[(idx < NES_SPEED_COUNT) ? idx : 2U];
+}
+
+uint16_t nes_speed_percent(uint8_t idx)
+{
+    return s_speed_pct[(idx < NES_SPEED_COUNT) ? idx : 2U];
+}
+
+void nes_speed_cycle_next(void)
+{
+    g_nes_speed_idx = (uint8_t)((g_nes_speed_idx + 1U) % NES_SPEED_COUNT);
+}
+
+static void vpad_sync_frame_skip(void)
+{
+    uint8_t idx = (g_nes_speed_idx < NES_SPEED_COUNT) ? g_nes_speed_idx : 2U;
+    nes_emu_set_frame_skip((s_int_scale == 2U) ? s_skip_2x[idx] : s_skip_1x[idx]);
+}
 
 void TIM3_IRQHandler(void)
 {
@@ -61,7 +98,9 @@ void TIM3_IRQHandler(void)
         g_nes_fps = (uint16_t)(cur - s_last_framecnt);
         s_last_framecnt = cur;
         LED0_TOGGLE();
-        printf("[NES] Logic FPS: %u | Vol: %u/30\r\n", (unsigned)g_nes_fps, (unsigned)es8388set.mvol);
+        printf("[NES] Logic FPS: %u (%s) | Scale: %ux | Vol: %u/30\r\n",
+               (unsigned)g_nes_fps, nes_speed_label_short(g_nes_speed_idx),
+               (unsigned)s_int_scale, (unsigned)es8388set.mvol);
     }
     TIM3->SR &= ~(1UL << 0);
 }
@@ -159,6 +198,7 @@ static uint8_t nes_tpad_fast_poll(void)
 #define VBTN_EXIT       (1U << 12)
 #define VBTN_DMODE      (1U << 13)
 #define VBTN_SCALE      (1U << 14)
+#define VBTN_SPEED      (1U << 15)
 
 /* Eye-comfort low-glare matte console grip theme (RGB565) */
 #define VPAD_COL_GRIP_BG    0x1082  /* Warm low-glare dark charcoal deck */
@@ -199,6 +239,7 @@ typedef struct
     int16_t  dpad_hit_r;    /* Extended thumb tracking radius */
     vrect_t  rc_exit;
     vrect_t  rc_vol;
+    vrect_t  rc_speed;
     vrect_t  rc_scale;
     vrect_t  rc_dmode;
     vrect_t  rc_select;
@@ -208,6 +249,7 @@ typedef struct
     vrect_t  rc_b;
     vrect_t  rc_a;
     vrect_t  rc_ab;
+    uint8_t  has_speed_btn;
     uint8_t  has_scale_btn;
     uint8_t  fsize;
 } vpad_geom_t;
@@ -286,6 +328,54 @@ static void vpad_draw_dpad_corner_marks(void)
     /* Bottom-Right corner pocket */
     lcd_draw_line((uint16_t)(cx + out), (uint16_t)(cy + in),  (uint16_t)(cx + out), (uint16_t)(cy + out), col);
     lcd_draw_line((uint16_t)(cx + in),  (uint16_t)(cy + out), (uint16_t)(cx + out), (uint16_t)(cy + out), col);
+}
+
+static void vpad_draw_speed_btn(uint8_t active)
+{
+    char     sstr[20];
+    uint16_t bw;
+    uint16_t idle_bg, idle_bdr, idle_fg;
+
+    if (!s_vp.enabled || !s_vp.has_speed_btn) return;
+    bw = (uint16_t)(s_vp.rc_speed.x1 - s_vp.rc_speed.x0 + 1U);
+
+    if (g_nes_font_avail && s_vp.fsize == 16U && bw >= 86U)
+    {
+        snprintf(sstr, sizeof(sstr), "\xCB\xD9\xB6\xC8%s", nes_speed_label_short(g_nes_speed_idx));
+    }
+    else if (bw >= ((s_vp.fsize == 16U) ? 74U : 56U))
+    {
+        snprintf(sstr, sizeof(sstr), "SPD:%s", nes_speed_label_short(g_nes_speed_idx));
+    }
+    else
+    {
+        snprintf(sstr, sizeof(sstr), "%s", nes_speed_label_short(g_nes_speed_idx));
+    }
+
+    if (g_nes_speed_idx > 2U)       /* Fast-Forward (1.25x / 1.5x / 2.0x): Warm Amber-Gold */
+    {
+        idle_bg  = 0x3140U;
+        idle_bdr = 0xFD20U;
+        idle_fg  = 0xFFE0U;
+    }
+    else if (g_nes_speed_idx < 2U)  /* Slow-Motion (0.5x / 0.75x): Cool Cyan-Teal */
+    {
+        idle_bg  = 0x1206U;
+        idle_bdr = 0x06FFU;
+        idle_fg  = 0x7FFFU;
+    }
+    else                            /* Standard 1.0x (60Hz): Matte Console Slate */
+    {
+        idle_bg  = VPAD_COL_BTN_IDLE;
+        idle_bdr = VPAD_COL_BTN_BDR;
+        idle_fg  = VPAD_COL_TEXT_SOFT;
+    }
+
+    vpad_draw_box_btn(&s_vp.rc_speed, sstr,
+                      active ? VPAD_COL_DPAD_ACT : idle_bg,
+                      active ? WHITE : idle_bdr,
+                      active ? BLACK : idle_fg,
+                      s_vp.fsize);
 }
 
 static void vpad_draw_scale_btn(uint8_t active)
@@ -474,6 +564,9 @@ static void vpad_draw_single_control(uint16_t bit, uint8_t active)
         case VBTN_VOL:
             vpad_draw_vol_btn(active);
             break;
+        case VBTN_SPEED:
+            vpad_draw_speed_btn(active);
+            break;
         case VBTN_SCALE:
             vpad_draw_scale_btn(active);
             break;
@@ -491,6 +584,22 @@ static void vpad_draw_single_control(uint16_t bit, uint8_t active)
     }
 }
 
+static void vpad_draw_portrait_topbar(void)
+{
+    char top_info[72];
+    const char *aud_tag = (g_audio_codec_type == AUDIO_CODEC_WM8978) ? "WM8978G"
+                        : ((g_audio_codec_type == AUDIO_CODEC_ES8388) ? "ES8388" : "MUTE");
+
+    if (!s_vp.portrait_deck) return;
+
+    lcd_fill(0, 0, (uint16_t)(lcddev.width - 1U), 19U, 0x0841U);
+    snprintf(top_info, sizeof(top_info), "MAP:%03d  AUDIO:%s  %s  SPD:%s",
+             MapperNo, aud_tag,
+             (s_int_scale == 2U) ? "2x2 (480x480)" : "1x1 (256x240)",
+             nes_speed_label_short(g_nes_speed_idx));
+    lcd_show_string(48, 4, (uint16_t)(lcddev.width - 52U), 12, 12, top_info, 0x7BEFU);
+}
+
 static void vpad_apply_integer_viewport(void)
 {
     lcd_set_window(0, 0, lcddev.width, lcddev.height);
@@ -498,10 +607,6 @@ static void vpad_apply_integer_viewport(void)
     if (s_vp.portrait_deck)
     {
         /* 480x800 Native Portrait: Upper 480x500 Display Zone (y = 0..499) above y = 500 Controller Deck */
-        char top_info[64];
-        const char *aud_tag = (g_audio_codec_type == AUDIO_CODEC_WM8978) ? "WM8978G"
-                            : ((g_audio_codec_type == AUDIO_CODEC_ES8388) ? "ES8388" : "MUTE");
-
         if (s_user_scale >= 2U)
         {
             /* 2x2 Pure Uniform Integer Scaling (Default):
@@ -512,17 +617,15 @@ static void vpad_apply_integer_viewport(void)
             s_nes_xoff  = 8U;   /* 8px left/right overscan trim so 240 * 2 = 480 fits with exact 2x2 pixels */
             s_scr_xoff  = 0U;
             s_nes_yoff  = 20U;  /* y = 20..499 (480x480) */
-            nes_emu_set_frame_skip(1U); /* 30FPS video / 60Hz logic & audio (zero FSMC/I2S DMA underrun) */
+            vpad_sync_frame_skip();
 
-            lcd_fill(0, 0, (uint16_t)(lcddev.width - 1U), 19U, 0x0841U);
-            snprintf(top_info, sizeof(top_info), "MAP:%03d   AUDIO:%s   2x2 INTEGER (480x480)", MapperNo, aud_tag);
-            lcd_show_string(76, 4, (uint16_t)(lcddev.width - 80U), 12, 12, top_info, 0x7BEFU);
+            vpad_draw_portrait_topbar();
             lcd_fill(0, 20U, (uint16_t)(lcddev.width - 1U), (uint16_t)(s_vp.deck_y - 1U), BLACK);
         }
         else
         {
             /* 1x1 Pure Uniform Integer Scaling (Live Toggle):
-             * Full uncropped 256x240 -> 256x240 physical pixels (1 NES px = exact 1x1 physical px, 60.0 FPS!) */
+             * Full uncropped 256x240 -> 256x240 physical pixels (1 NES px = exact 1x1 physical px) */
             uint16_t bz_x0, bz_y0, bz_x1, bz_y1;
             s_int_scale = 1U;
             s_win_w     = 256U;
@@ -530,7 +633,7 @@ static void vpad_apply_integer_viewport(void)
             s_nes_xoff  = 0U;   /* Zero horizontal crop: all 256x240 native NES pixels shown */
             s_scr_xoff  = (uint16_t)((lcddev.width - s_win_w) / 2U);        /* 112 */
             s_nes_yoff  = (uint16_t)(20U + (480U - s_win_h) / 2U);          /* 140 */
-            nes_emu_set_frame_skip(0U); /* Full 60.0 FPS video & 60Hz audio */
+            vpad_sync_frame_skip();
 
             bz_x0 = (uint16_t)(s_scr_xoff - 20U);
             bz_y0 = (uint16_t)(s_nes_yoff - 22U);
@@ -538,8 +641,7 @@ static void vpad_apply_integer_viewport(void)
             bz_y1 = (uint16_t)(s_nes_yoff + s_win_h + 29U);
 
             lcd_fill(0, 0, (uint16_t)(lcddev.width - 1U), (uint16_t)(s_vp.deck_y - 1U), 0x0841U);
-            snprintf(top_info, sizeof(top_info), "MAP:%03d   AUDIO:%s   1x1 INTEGER (256x240 60FPS)", MapperNo, aud_tag);
-            lcd_show_string(62, 4, (uint16_t)(lcddev.width - 66U), 12, 12, top_info, 0x7BEFU);
+            vpad_draw_portrait_topbar();
 
             /* Matte dark GameBoy screen bezel framing the unscaled 256x240 CRT window */
             lcd_fill(bz_x0, bz_y0, bz_x1, bz_y1, 0x10A2U);
@@ -563,7 +665,7 @@ static void vpad_apply_integer_viewport(void)
             s_nes_xoff  = 8U;
             s_scr_xoff  = s_vp.left_w;
             s_nes_yoff  = (uint16_t)((lcddev.height - s_win_h) / 2U);
-            nes_emu_set_frame_skip(1U);
+            vpad_sync_frame_skip();
             lcd_fill(s_vp.left_w, 0, (uint16_t)(s_vp.right_x - 1U), (uint16_t)(lcddev.height - 1U), BLACK);
         }
         else
@@ -574,7 +676,7 @@ static void vpad_apply_integer_viewport(void)
             s_nes_xoff  = 0U;
             s_scr_xoff  = (uint16_t)((lcddev.width - s_win_w) / 2U);
             s_nes_yoff  = (uint16_t)((lcddev.height - s_win_h) / 2U);
-            nes_emu_set_frame_skip(0U);
+            vpad_sync_frame_skip();
             lcd_fill(s_vp.left_w, 0, (uint16_t)(s_vp.right_x - 1U), (uint16_t)(lcddev.height - 1U), 0x0841U);
             lcd_fill(s_scr_xoff, s_nes_yoff, (uint16_t)(s_scr_xoff + s_win_w - 1U),
                      (uint16_t)(s_nes_yoff + s_win_h - 1U), BLACK);
@@ -586,8 +688,8 @@ static void vpad_apply_integer_viewport(void)
 
 static void vpad_setup_and_draw(void)
 {
-    static const uint16_t all_bits[15] = {
-        VBTN_EXIT, VBTN_VOL, VBTN_SCALE, VBTN_DMODE, VBTN_UP, VBTN_DOWN, VBTN_LEFT, VBTN_RIGHT,
+    static const uint16_t all_bits[16] = {
+        VBTN_EXIT, VBTN_VOL, VBTN_SPEED, VBTN_SCALE, VBTN_DMODE, VBTN_UP, VBTN_DOWN, VBTN_LEFT, VBTN_RIGHT,
         VBTN_SELECT, VBTN_START, VBTN_TB, VBTN_TA, VBTN_B, VBTN_A, VBTN_AB
     };
     uint8_t i;
@@ -601,41 +703,46 @@ static void vpad_setup_and_draw(void)
         /* =====================================================================
          * Primary Eye-Comfort Target: 480x800 Native Portrait (4.3" NT35510 0x5510)
          * - Upper Display  : 480x500 (y = 0..499) supporting STRICT Uniform Integer Scaling ONLY:
-         *                    * 2x2 Integer (Default: 480x480, 1 NES px = 2x2 physical px, 30FPS/60Hz)
-         *                    * 1x1 Integer (Live Toggle: 256x240 uncropped, 1 NES px = 1x1 px, 60FPS!)
+         *                    * 2x2 Integer (Default: 480x480, 1 NES px = 2x2 physical px)
+         *                    * 1x1 Integer (Live Toggle: 256x240 uncropped, 1 NES px = 1x1 px)
          * - Controller Deck: 480x300 (y = 500..799, GameBoy-style matte dark deck with
-         *                    192x192 / 22.5mm D-Pad, 82px round B/A, & live [画面2倍/1倍] switch!)
+         *                    5-button top tuning bar [退出 | VOL | 速度 | 画面2倍/1倍 | 十字8向/4向],
+         *                    188x188 / 22mm D-Pad, bottom [SELECT] [START], & 82px round B/A!)
          * ===================================================================== */
         s_vp.enabled       = 1;
         s_vp.portrait_deck = 1;
+        s_vp.has_speed_btn = 1;
         s_vp.has_scale_btn = 1;
         s_vp.deck_y        = 500;
         s_vp.left_w        = 240;
         s_vp.right_x       = 240;
         s_vp.fsize         = 16;
 
-        /* Top Utility Row of Bottom Deck (y = 508..544): 6 buttons across 480px */
-        s_vp.rc_exit       = (vrect_t){   4, 508,  73, 544 };
-        s_vp.rc_vol        = (vrect_t){  79, 508, 152, 544 };
-        s_vp.rc_scale      = (vrect_t){ 158, 508, 233, 544 };
-        s_vp.rc_dmode      = (vrect_t){ 239, 508, 318, 544 };
-        s_vp.rc_select     = (vrect_t){ 324, 508, 397, 544 };
-        s_vp.rc_start      = (vrect_t){ 403, 508, 475, 544 };
+        /* Top Tuning Bar of Bottom Deck (y = 506..541): 5 wide buttons across 480px */
+        s_vp.rc_exit       = (vrect_t){   5, 506,  75, 541 };
+        s_vp.rc_vol        = (vrect_t){  81, 506, 160, 541 };
+        s_vp.rc_speed      = (vrect_t){ 166, 506, 271, 541 };
+        s_vp.rc_scale      = (vrect_t){ 277, 506, 370, 541 };
+        s_vp.rc_dmode      = (vrect_t){ 376, 506, 474, 541 };
 
-        /* Giant 192x192 px (22.5mm x 22.5mm, 64px wide arms) Anti-Mispress Cross D-Pad */
+        /* Giant 188x188 px (22.0mm x 22.0mm, 62px wide arms) Anti-Mispress Cross D-Pad */
         s_vp.dpad_cx       = 112;
-        s_vp.dpad_cy       = 674;
-        s_vp.dpad_arm      = 32;
-        s_vp.dpad_len      = 96;
-        s_vp.dpad_dead     = 23;
-        s_vp.dpad_hit_r    = 118;
+        s_vp.dpad_cy       = 646;
+        s_vp.dpad_arm      = 31;
+        s_vp.dpad_len      = 94;
+        s_vp.dpad_dead     = 22;
+        s_vp.dpad_hit_r    = 112;
+
+        /* Classic GameBoy Bottom Pill Row: [SELECT] [START] on Left, [A + B] on Right */
+        s_vp.rc_select     = (vrect_t){  14, 752, 117, 790 };
+        s_vp.rc_start      = (vrect_t){ 127, 752, 230, 790 };
 
         /* Bottom-Right Arcade Cluster (x = 240..479, 240px spacious width!) */
-        s_vp.rc_tb         = (vrect_t){ 266, 558, 357, 602 };
-        s_vp.rc_ta         = (vrect_t){ 375, 558, 466, 602 };
-        s_vp.rc_b          = (vrect_t){ 262, 652, 343, 733 };  /* 82x82 (9.6mm) round B */
-        s_vp.rc_a          = (vrect_t){ 382, 616, 463, 697 };  /* 82x82 (9.6mm) round A */
-        s_vp.rc_ab         = (vrect_t){ 274, 746, 466, 790 };  /* Wide 193x45 [A + B] bar */
+        s_vp.rc_tb         = (vrect_t){ 266, 554, 357, 598 };
+        s_vp.rc_ta         = (vrect_t){ 375, 554, 466, 598 };
+        s_vp.rc_b          = (vrect_t){ 262, 648, 343, 729 };  /* 82x82 (9.6mm) round B */
+        s_vp.rc_a          = (vrect_t){ 382, 612, 463, 693 };  /* 82x82 (9.6mm) round A */
+        s_vp.rc_ab         = (vrect_t){ 274, 752, 466, 790 };  /* Wide 193x39 [A + B] bar */
     }
     else if (lcddev.width >= 700U && lcddev.height >= 480U)
     {
@@ -646,18 +753,20 @@ static void vpad_setup_and_draw(void)
          * - Right Grip     : 160x480 (x = 640..799)
          * ===================================================================== */
         s_vp.enabled       = 1;
+        s_vp.has_speed_btn = 1;
         s_vp.has_scale_btn = 1;
         s_vp.left_w        = 160;
         s_vp.right_x       = 640;
         s_vp.fsize         = 16;
 
-        s_vp.rc_exit       = (vrect_t){  6, 10,  76, 46 };
-        s_vp.rc_vol        = (vrect_t){ 82, 10, 153, 46 };
-        s_vp.rc_scale      = (vrect_t){  6, 54,  76, 90 };
-        s_vp.rc_dmode      = (vrect_t){ 82, 54, 153, 90 };
+        s_vp.rc_exit       = (vrect_t){  6,  8,  76,  42 };
+        s_vp.rc_vol        = (vrect_t){ 82,  8, 153,  42 };
+        s_vp.rc_scale      = (vrect_t){  6, 48,  76,  82 };
+        s_vp.rc_dmode      = (vrect_t){ 82, 48, 153,  82 };
+        s_vp.rc_speed      = (vrect_t){  6, 88, 153, 122 };
 
         s_vp.dpad_cx       = 80;
-        s_vp.dpad_cy       = 296;
+        s_vp.dpad_cy       = 306;
         s_vp.dpad_arm      = 25;
         s_vp.dpad_len      = 74;
         s_vp.dpad_dead     = 19;
@@ -691,19 +800,21 @@ static void vpad_setup_and_draw(void)
         s_nes_xoff   = 0;
         s_scr_xoff   = (uint16_t)((lcddev.width - s_win_w) / 2U);
         s_nes_yoff   = (uint16_t)((lcddev.height - s_win_h) / 2U);
-        nes_emu_set_frame_skip(0U);
+        vpad_sync_frame_skip();
 
-        s_vp.enabled    = 1;
-        s_vp.left_w     = s_scr_xoff;
-        s_vp.right_x    = (uint16_t)(s_scr_xoff + s_win_w);
-        s_vp.fsize      = 12;
+        s_vp.enabled       = 1;
+        s_vp.has_speed_btn = 1;
+        s_vp.left_w        = s_scr_xoff;
+        s_vp.right_x       = (uint16_t)(s_scr_xoff + s_win_w);
+        s_vp.fsize         = 12;
 
         s_vp.rc_exit    = (vrect_t){ 4,  6,  52,  32 };
         s_vp.rc_vol     = (vrect_t){ 56, 6,  107, 32 };
-        s_vp.rc_dmode   = (vrect_t){ 4,  38, 107, 64 };
+        s_vp.rc_dmode   = (vrect_t){ 4,  36, 107, 60 };
+        s_vp.rc_speed   = (vrect_t){ 4,  64, 107, 88 };
 
         s_vp.dpad_cx    = (int16_t)(s_vp.left_w / 2U);
-        s_vp.dpad_cy    = 200;
+        s_vp.dpad_cy    = 204;
         s_vp.dpad_arm   = 18;
         s_vp.dpad_len   = 52;
         s_vp.dpad_dead  = 14;
@@ -730,7 +841,7 @@ static void vpad_setup_and_draw(void)
         s_nes_xoff   = (uint16_t)((256U - s_win_w) / 2U);
         s_scr_xoff   = (uint16_t)((lcddev.width - s_win_w) / 2U);
         s_nes_yoff   = (uint16_t)((lcddev.height - s_win_h) / 2U);
-        nes_emu_set_frame_skip(0U);
+        vpad_sync_frame_skip();
         s_vp.enabled = 0;
     }
 
@@ -762,7 +873,7 @@ static void vpad_setup_and_draw(void)
         {
             char badge[28];
             snprintf(badge, sizeof(badge), "MAP:%03d  %s", MapperNo, (tp_dev.touchtype & 0x80U) ? "5PT TOUCH" : "TOUCH");
-            lcd_show_string(10, 104, (uint16_t)(s_vp.left_w - 14U), 12, 12, badge, 0x8430);
+            lcd_show_string(10, 130, (uint16_t)(s_vp.left_w - 14U), 12, 12, badge, 0x8430);
             lcd_show_string((uint16_t)(s_vp.right_x + 20U), 108, 128, 12, 12, "ARCADE ACTION PAD", 0x8430);
         }
     }
@@ -773,8 +884,8 @@ static void vpad_setup_and_draw(void)
     lcd_draw_circle((uint16_t)s_vp.dpad_cx, (uint16_t)s_vp.dpad_cy, (uint8_t)(s_vp.dpad_arm / 2), VPAD_COL_DPAD_BDR);
     vpad_draw_dpad_corner_marks();
 
-    /* Draw all 15 virtual gamepad controls in initial idle state */
-    for (i = 0; i < 15U; i++)
+    /* Draw all 16 virtual gamepad controls in initial idle state */
+    for (i = 0; i < 16U; i++)
     {
         vpad_draw_single_control(all_bits[i], 0);
     }
@@ -939,11 +1050,12 @@ static uint8_t nes_touch_fast_poll(vpoint_t *out_pts)
 
 static uint8_t vpad_poll_and_render(uint8_t *out_exit_req)
 {
-    static const uint16_t tracked_bits[15] = {
-        VBTN_EXIT, VBTN_VOL, VBTN_SCALE, VBTN_DMODE, VBTN_UP, VBTN_DOWN, VBTN_LEFT, VBTN_RIGHT,
+    static const uint16_t tracked_bits[16] = {
+        VBTN_EXIT, VBTN_VOL, VBTN_SPEED, VBTN_SCALE, VBTN_DMODE, VBTN_UP, VBTN_DOWN, VBTN_LEFT, VBTN_RIGHT,
         VBTN_SELECT, VBTN_START, VBTN_TB, VBTN_TA, VBTN_B, VBTN_A, VBTN_AB
     };
     static uint8_t vol_prev_down   = 0;
+    static uint8_t speed_prev_down = 0;
     static uint8_t scale_prev_down = 0;
     static uint8_t dmode_prev_down = 0;
     static uint8_t exit_hold_cnt   = 0;
@@ -953,6 +1065,7 @@ static uint8_t vpad_poll_and_render(uint8_t *out_exit_req)
     uint16_t vis_mask = 0;
     uint8_t  pad_bits = 0;
     uint16_t diff;
+    uint8_t  speed_toggled = 0;
     uint8_t  scale_toggled = 0;
     uint8_t  dmode_toggled = 0;
     uint8_t  turbo_on = (uint8_t)((g_nes_framecnt >> 1) & 1U); /* ~15Hz arcade auto-fire */
@@ -989,6 +1102,11 @@ static uint8_t vpad_poll_and_render(uint8_t *out_exit_req)
             vis_mask |= VBTN_VOL;
             continue;
         }
+        if (s_vp.has_speed_btn && vrect_hit(&s_vp.rc_speed, tx, ty, 2U))
+        {
+            vis_mask |= VBTN_SPEED;
+            continue;
+        }
         if (s_vp.has_scale_btn && vrect_hit(&s_vp.rc_scale, tx, ty, 2U))
         {
             vis_mask |= VBTN_SCALE;
@@ -1014,7 +1132,7 @@ static uint8_t vpad_poll_and_render(uint8_t *out_exit_req)
 
         /* 2. Giant Anti-Mispress Cross D-Pad (Left Zone) */
         if (tx < (uint16_t)(s_vp.left_w + 18U) &&
-            (!s_vp.portrait_deck || ty >= (uint16_t)(s_vp.rc_exit.y1 + 4U)) &&
+            (!s_vp.portrait_deck || (ty >= (uint16_t)(s_vp.rc_exit.y1 + 5U) && ty <= (uint16_t)(s_vp.rc_select.y0 - 5U))) &&
             adx <= s_vp.dpad_hit_r && ady <= s_vp.dpad_hit_r)
         {
             int16_t major = (adx >= ady) ? adx : ady;
@@ -1092,6 +1210,15 @@ static uint8_t vpad_poll_and_render(uint8_t *out_exit_req)
     }
     vol_prev_down = (vis_mask & VBTN_VOL) ? 1U : 0U;
 
+    /* Handle 6-Step Game Speed (0.5x / 0.75x / 1.0x / 1.25x / 1.5x / 2.0x) toggle rising edge */
+    if ((vis_mask & VBTN_SPEED) && !speed_prev_down)
+    {
+        nes_speed_cycle_next();
+        vpad_sync_frame_skip();
+        speed_toggled = 1U;
+    }
+    speed_prev_down = (vis_mask & VBTN_SPEED) ? 1U : 0U;
+
     /* Handle 2x2 <-> 1x1 Pure Integer Scale toggle rising edge */
     if ((vis_mask & VBTN_SCALE) && !scale_prev_down)
     {
@@ -1125,21 +1252,28 @@ static uint8_t vpad_poll_and_render(uint8_t *out_exit_req)
 
     /* Delta-only tactile button highlight redraw (<50us only when a button state flips!) */
     diff = (uint16_t)(vis_mask ^ s_vpad_vis_mask);
-    if (diff != 0U || scale_toggled || dmode_toggled)
+    if (diff != 0U || speed_toggled || scale_toggled || dmode_toggled)
     {
         lcd_set_window(0, 0, lcddev.width, lcddev.height);
         if (scale_toggled)
         {
             vpad_apply_integer_viewport();
         }
+        else if (speed_toggled && s_vp.portrait_deck)
+        {
+            vpad_draw_portrait_topbar();
+        }
         if (dmode_toggled)
         {
             vpad_draw_dpad_corner_marks();
         }
-        for (i = 0; i < 15U; i++)
+        for (i = 0; i < 16U; i++)
         {
             uint16_t bit = tracked_bits[i];
-            if ((diff & bit) || (scale_toggled && bit == VBTN_SCALE) || (dmode_toggled && bit == VBTN_DMODE))
+            if ((diff & bit) ||
+                (speed_toggled && bit == VBTN_SPEED) ||
+                (scale_toggled && bit == VBTN_SCALE) ||
+                (dmode_toggled && bit == VBTN_DMODE))
             {
                 vpad_draw_single_control(bit, (vis_mask & bit) ? 1U : 0U);
             }
@@ -1315,26 +1449,57 @@ void nes_audio_codec_vol_set(uint8_t vol_0_30)
 #if NES_ENABLE_SOUND
 static void nes_i2s_dma_irq_cb(void)
 {
-    s_dma_free_idx = (I2S_TX_DMASx->CR & (1UL << 19)) ? 0U : 1U;
-    s_dma_tx_done  = 1U;
+    int16_t *dst = (I2S_TX_DMASx->CR & (1UL << 19)) ? s_i2s_buf0 : s_i2s_buf1;
+    uint16_t n   = s_i2s_block_len;
+    uint16_t i;
+
+    if (dst == NULL || n == 0U)
+    {
+        return;
+    }
+
+    if (s_pcm_fifo != NULL && s_fifo_cnt > 0U)
+    {
+        const int16_t *src = &s_pcm_fifo[(uint32_t)s_fifo_rd * n];
+        for (i = 0; i < n; i++)
+        {
+            int16_t s        = src[i];
+            dst[2U * i]      = s;
+            dst[2U * i + 1U] = s;
+        }
+        s_fifo_rd = (uint8_t)((s_fifo_rd + 1U) & (NES_AUDIO_FIFO_SLOTS - 1U));
+        s_fifo_cnt--;
+    }
+    else
+    {
+        memset(dst, 0, (size_t)n * 4U);
+    }
 }
 
 int nes_port_audio_init(uint32_t sample_rate, uint16_t samples_per_frame)
 {
     s_i2s_buf0 = (int16_t *)mymalloc(SRAMIN, (uint32_t)samples_per_frame * 4U);
     s_i2s_buf1 = (int16_t *)mymalloc(SRAMIN, (uint32_t)samples_per_frame * 4U);
-    if (!s_i2s_buf0 || !s_i2s_buf1)
+    s_pcm_fifo = (int16_t *)mymalloc(SRAMIN, (uint32_t)samples_per_frame * NES_AUDIO_FIFO_SLOTS * sizeof(int16_t));
+    if (!s_i2s_buf0 || !s_i2s_buf1 || !s_pcm_fifo)
     {
         myfree(SRAMIN, s_i2s_buf0); s_i2s_buf0 = NULL;
         myfree(SRAMIN, s_i2s_buf1); s_i2s_buf1 = NULL;
+        myfree(SRAMIN, s_pcm_fifo); s_pcm_fifo = NULL;
         return -1;
     }
 
     memset(s_i2s_buf0, 0, (size_t)samples_per_frame * 4U);
     memset(s_i2s_buf1, 0, (size_t)samples_per_frame * 4U);
+    memset(s_pcm_fifo, 0, (size_t)samples_per_frame * NES_AUDIO_FIFO_SLOTS * sizeof(int16_t));
 
-    s_dma_tx_done  = 0;
-    s_dma_free_idx = 0;
+    s_i2s_block_len  = samples_per_frame;
+    s_fifo_rd        = 0;
+    s_fifo_wr        = 0;
+    s_fifo_cnt       = 0;
+    s_stage_fill     = 0;
+    s_rs_phase_q16   = 0;
+    s_rs_prev_sample = 0;
 
     if (g_audio_codec_type == AUDIO_CODEC_WM8978)
     {
@@ -1363,26 +1528,60 @@ int nes_port_audio_init(uint32_t sample_rate, uint16_t samples_per_frame)
 
 void nes_port_audio_output(const int16_t *mono_samples, uint16_t count)
 {
-    int16_t *dst;
-    uint16_t i;
-    uint32_t guard = 0;
+    uint8_t  spd_idx;
+    uint32_t step_q16;
+    uint32_t pos_q16;
+    uint32_t limit_q16;
+    int16_t *slot;
 
-    if (!s_i2s_buf0 || !s_i2s_buf1) return;
-
-    while (!s_dma_tx_done && guard < 30000U)
+    if (!s_i2s_buf0 || !s_i2s_buf1 || !s_pcm_fifo || count == 0U || s_i2s_block_len == 0U)
     {
-        __WFI();
-        guard++;
+        return;
     }
-    s_dma_tx_done = 0;
 
-    dst = (s_dma_free_idx == 0U) ? s_i2s_buf0 : s_i2s_buf1;
-    for (i = 0; i < count; i++)
+    /* Fixed 22050Hz I2S2 DMA + Q16 Linear-Interpolated Resampler:
+     * Drives exact 0.5x (30Hz), 0.75x (45Hz), 1.0x (60Hz), 1.25x (75Hz), 1.5x (90Hz), 2.0x (120Hz)
+     * game & audio pacing with zero PLLI2S reconfiguration pops and 3-block burst cushion! */
+    spd_idx   = (g_nes_speed_idx < NES_SPEED_COUNT) ? g_nes_speed_idx : 2U;
+    step_q16  = s_speed_q16[spd_idx];
+    pos_q16   = s_rs_phase_q16;
+    limit_q16 = ((uint32_t)count) << 16;
+    slot      = &s_pcm_fifo[(uint32_t)s_fifo_wr * s_i2s_block_len];
+
+    while (pos_q16 < limit_q16)
     {
-        int16_t s        = mono_samples[i];
-        dst[2U * i]      = s;
-        dst[2U * i + 1U] = s;
+        uint32_t k    = pos_q16 >> 16;
+        uint32_t frac = (pos_q16 >> 8) & 0xFFU;
+        int32_t  s0   = (k == 0U) ? (int32_t)s_rs_prev_sample : (int32_t)mono_samples[k - 1U];
+        int32_t  s1   = (int32_t)mono_samples[k];
+
+        slot[s_stage_fill++] = (int16_t)(s0 + (((s1 - s0) * (int32_t)frac) >> 8));
+        pos_q16 += step_q16;
+
+        if (s_stage_fill >= s_i2s_block_len)
+        {
+            uint32_t guard = 0;
+            while (s_fifo_cnt >= (NES_AUDIO_FIFO_SLOTS - 1U) && guard < 60000U)
+            {
+                __WFI();
+                guard++;
+            }
+
+            __disable_irq();
+            if (s_fifo_cnt < (NES_AUDIO_FIFO_SLOTS - 1U))
+            {
+                s_fifo_wr = (uint8_t)((s_fifo_wr + 1U) & (NES_AUDIO_FIFO_SLOTS - 1U));
+                s_fifo_cnt++;
+            }
+            __enable_irq();
+
+            s_stage_fill = 0U;
+            slot = &s_pcm_fifo[(uint32_t)s_fifo_wr * s_i2s_block_len];
+        }
     }
+
+    s_rs_prev_sample = mono_samples[count - 1U];
+    s_rs_phase_q16   = pos_q16 - limit_q16;
 }
 
 void nes_port_audio_deinit(void)
@@ -1398,6 +1597,9 @@ void nes_port_audio_deinit(void)
 
     myfree(SRAMIN, s_i2s_buf0); s_i2s_buf0 = NULL;
     myfree(SRAMIN, s_i2s_buf1); s_i2s_buf1 = NULL;
+    myfree(SRAMIN, s_pcm_fifo); s_pcm_fifo = NULL;
+    s_i2s_block_len = 0;
+    s_fifo_cnt      = 0;
 }
 #endif /* NES_ENABLE_SOUND */
 
