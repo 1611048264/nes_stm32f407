@@ -1,15 +1,13 @@
 /**
  * @file    nes_console_ui.c
- * @brief   Standalone FC/NES Game Console Launcher UI & Dual-Drive (SD + SPI Flash) File Manager
+ * @brief   Standalone FC/NES Game Console Launcher UI & Interactive SD/Flash File Browser Dialog
  * @details Supports:
- *          - Full recursive .nes ROM discovery (up to 3 directory levels) across BOTH:
- *              * 1: Onboard W25Q128 16MB SPI Flash (12MB FatFs partition, any subfolder)
- *              * 0: SDIO TF/SD Card (any subfolder)
- *          - Color-coded [FLS] (Cyan) & [SD] (Green) badges + Tap-on-Status-Bar drive filter
- *            ([ALL 全部] / [FLASH 板载1:] / [SD卡 0:])
- *          - One-click Touchscreen [拷入FLS / TO-FLS] to install .nes games from SD Card (0:)
- *            into Onboard SPI Flash (1:/NES/) for standalone zero-SD offline play, plus two-tap
- *            confirmed [删FLS / DEL-FLS] to free SPI Flash space
+ *          - Interactive Modal File Browser Dialog ([浏览 / BROWSE]) to navigate arbitrary
+ *            folder hierarchies on 0: (TF/SD Card) and 1: (Onboard W25Q128 SPI Flash), open/play
+ *            any .nes file, or copy any SD .nes file into 1:/NES/
+ *          - Automatic Dual-Drive recursive .nes catalog (1: SPI Flash + 0: SD Card) with
+ *            [FLS] / [SD] badges and Tap-on-Status-Bar drive filter
+ *          - Transparent-overlay button typography matching every button background cleanly
  *          - Built-in zero-storage interactive 6502 Audio/Video/Gamepad Self-Test ROM
  */
 
@@ -26,6 +24,7 @@
 #include "./BSP/KEY/key.h"
 #include "./BSP/LCD/lcd.h"
 #include "./BSP/TOUCH/touch.h"
+#include "./BSP/TPAD/tpad.h"
 #include "./BSP/SDIO/sdio_sdcard.h"
 #include "./BSP/NORFLASH/norflash.h"
 #include "./BSP/ES8388/es8388.h"
@@ -37,27 +36,31 @@
  * ========================================================================================= */
 #define COL_BG              0x0861U     /* Deep charcoal-navy background */
 #define COL_HEADER_BG       0xC800U     /* Famicom crimson red header    */
+#define COL_DLG_HDR_BG      0x1993U     /* File dialog royal blue header */
 #define COL_STATUS_BG       0x18E3U     /* Dark slate status strip       */
 #define COL_ROW_EVEN        0x10A2U     /* Even list row                 */
 #define COL_ROW_ODD         0x0861U     /* Odd list row                  */
 #define COL_ROW_SEL         0x0318U     /* Highlighted selection blue    */
 #define COL_BTN_BG          0x2124U     /* Bottom button background      */
+#define COL_BTN_BROWSE      0x2A69U     /* File browser teal-blue button */
 #define COL_BTN_FLASH       0x1A68U     /* Copy-to-Flash steel blue      */
 #define COL_BTN_DEL_WARN    0x9100U     /* Delete confirm warning amber  */
+#define COL_BTN_CLOSE       0x9002U     /* Dialog close crimson button   */
 #define COL_BTN_START       0x04A0U     /* Start button emerald green    */
 #define COL_BTN_BORDER      0x5ACBU     /* Button border steel gray      */
 #define COL_TEXT_MAIN       0xFFFFU     /* Crisp white                   */
 #define COL_TEXT_GOLD       0xFFE0U     /* Famicom gold                  */
+#define COL_TEXT_ORANGE     0xFD20U     /* Folder badge warm orange      */
 #define COL_TEXT_DIM        0xAD55U     /* Muted silver                  */
-#define COL_TEXT_OK         0x07E0U     /* Bright green (SD badge)       */
+#define COL_TEXT_OK         0x07E0U     /* Bright green (SD / NES badge) */
 #define COL_TEXT_CYAN       0x07FFU     /* Bright cyan (SPI Flash badge) */
 
 /* =========================================================================================
  * ROM Catalog Data Structures (Allocated in SRAMIN so SRAMEX stays 100% contiguous for ROMs)
  * ========================================================================================= */
 #define MAX_ROM_ENTRIES     128
-#define MAX_PATH_LEN        96
-#define MAX_NAME_LEN        52
+#define MAX_PATH_LEN        128
+#define MAX_NAME_LEN        56
 #define MAX_SCAN_DEPTH      3U
 
 #define DRIVE_FILTER_ALL    0U          /* Show both 1: SPI Flash and 0: SD Card */
@@ -71,6 +74,18 @@ typedef struct
     uint32_t size_kb;
     uint8_t  is_flash;                  /* 1 = 1: Onboard SPI Flash, 0 = 0: SD Card */
 } nes_rom_item_t;
+
+typedef struct
+{
+    uint16_t hdr_h;
+    uint16_t sta_h;
+    uint16_t ftr_h;
+    uint16_t row_h;
+    uint16_t list_y;
+    uint16_t rows_per_page;
+    uint8_t  fsize;
+    uint8_t  hdr_fsize;
+} ui_layout_t;
 
 static nes_rom_item_t *s_rom_list          = NULL;
 static uint16_t        s_rom_count         = 0;
@@ -88,7 +103,7 @@ uint8_t  g_nes_flash_mounted = 0;
 uint32_t g_nes_flash_free_kb = 0;
 
 /* =========================================================================================
- * Helper: Dual-Mode Text Renderer (GBK Chinese via W25Q128 or Built-in ASCII Fallback)
+ * Helper: Transparent-Background Dual-Mode Text Renderer (GBK Chinese or ASCII Fallback)
  * ========================================================================================= */
 static void ui_draw_text(uint16_t x, uint16_t y, uint16_t max_w, uint8_t fsize, const char *str, uint16_t color)
 {
@@ -100,6 +115,35 @@ static void ui_draw_text(uint16_t x, uint16_t y, uint16_t max_w, uint8_t fsize, 
     {
         lcd_show_string(x, y, max_w, fsize, fsize, (char *)str, color);
     }
+}
+
+static void ui_wait_touch_release(void)
+{
+    uint8_t guard = 0;
+    while (guard < 40U)
+    {
+        tp_dev.scan(0);
+        if ((tp_dev.sta & TP_PRES_DOWN) == 0)
+        {
+            break;
+        }
+        delay_ms(10);
+        guard++;
+    }
+}
+
+static void ui_show_popup(const ui_layout_t *ly, const char *msg_zh_gbk, const char *msg_en, uint16_t border_col)
+{
+    uint16_t bw = (lcddev.width >= 480) ? 340 : ((lcddev.width >= 320) ? 240 : 210);
+    uint16_t bh = 74;
+    uint16_t bx = (uint16_t)((lcddev.width - bw) / 2U);
+    uint16_t by = (uint16_t)((lcddev.height - bh) / 2U);
+
+    lcd_fill(bx, by, (uint16_t)(bx + bw - 1U), (uint16_t)(by + bh - 1U), COL_STATUS_BG);
+    lcd_draw_rectangle(bx, by, (uint16_t)(bx + bw - 1U), (uint16_t)(by + bh - 1U), border_col);
+    ui_draw_text((uint16_t)(bx + 12U), (uint16_t)(by + (bh - ly->fsize) / 2U),
+                 (uint16_t)(bw - 24U), ly->fsize,
+                 g_nes_font_avail ? msg_zh_gbk : msg_en, COL_TEXT_GOLD);
 }
 
 /* =========================================================================================
@@ -123,33 +167,18 @@ static void nes_run_builtin_self_test_rom(void)
     };
 
     static const uint8_t prg_boot[] = {
-        0x78,                         /* C000: SEI */
-        0xD8,                         /* C001: CLD */
-        0xA2, 0xFF, 0x9A,             /* C002: LDX #$FF; TXS */
-        0xA9, 0x00, 0x8D, 0x00, 0x20, /* C005: LDA #$00; STA $2000 */
-        0x8D, 0x01, 0x20,             /* C00A: STA $2001 */
-        0xA9, 0x3F, 0x8D, 0x06, 0x20,
-        0xA9, 0x00, 0x8D, 0x06, 0x20,
-        0xA9, 0x0F, 0x8D, 0x07, 0x20,
-        0xA9, 0x11, 0x8D, 0x07, 0x20,
-        0xA9, 0x21, 0x8D, 0x07, 0x20,
-        0xA9, 0x30, 0x8D, 0x07, 0x20,
-        0xA9, 0x3F, 0x8D, 0x06, 0x20,
-        0xA9, 0x10, 0x8D, 0x06, 0x20,
-        0xA9, 0x0F, 0x8D, 0x07, 0x20,
-        0xA9, 0x16, 0x8D, 0x07, 0x20,
-        0xA9, 0x28, 0x8D, 0x07, 0x20,
-        0xA9, 0x30, 0x8D, 0x07, 0x20,
-        0xA9, 0x20, 0x8D, 0x06, 0x20,
-        0xA9, 0x40, 0x8D, 0x06, 0x20,
-        0xA2, 0x40,
-        0xA9, 0x01, 0x8D, 0x07, 0x20,
-        0xCA, 0xD0, 0xF8,
-        0xA9, 0x23, 0x8D, 0x06, 0x20,
-        0xA9, 0x20, 0x8D, 0x06, 0x20,
-        0xA2, 0x40,
-        0xA9, 0x01, 0x8D, 0x07, 0x20,
-        0xCA, 0xD0, 0xF8,
+        0x78, 0xD8, 0xA2, 0xFF, 0x9A,
+        0xA9, 0x00, 0x8D, 0x00, 0x20, 0x8D, 0x01, 0x20,
+        0xA9, 0x3F, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20,
+        0xA9, 0x0F, 0x8D, 0x07, 0x20, 0xA9, 0x11, 0x8D, 0x07, 0x20,
+        0xA9, 0x21, 0x8D, 0x07, 0x20, 0xA9, 0x30, 0x8D, 0x07, 0x20,
+        0xA9, 0x3F, 0x8D, 0x06, 0x20, 0xA9, 0x10, 0x8D, 0x06, 0x20,
+        0xA9, 0x0F, 0x8D, 0x07, 0x20, 0xA9, 0x16, 0x8D, 0x07, 0x20,
+        0xA9, 0x28, 0x8D, 0x07, 0x20, 0xA9, 0x30, 0x8D, 0x07, 0x20,
+        0xA9, 0x20, 0x8D, 0x06, 0x20, 0xA9, 0x40, 0x8D, 0x06, 0x20,
+        0xA2, 0x40, 0xA9, 0x01, 0x8D, 0x07, 0x20, 0xCA, 0xD0, 0xF8,
+        0xA9, 0x23, 0x8D, 0x06, 0x20, 0xA9, 0x20, 0x8D, 0x06, 0x20,
+        0xA2, 0x40, 0xA9, 0x01, 0x8D, 0x07, 0x20, 0xCA, 0xD0, 0xF8,
         0xA9, 0x74, 0x85, 0x00, 0x8D, 0x00, 0x02,
         0xA9, 0x02, 0x8D, 0x01, 0x02,
         0xA9, 0x00, 0x8D, 0x02, 0x02,
@@ -158,8 +187,7 @@ static void nes_run_builtin_self_test_rom(void)
         0xA9, 0x8A, 0x8D, 0x00, 0x40,
         0xA9, 0xD5, 0x8D, 0x02, 0x40,
         0xA9, 0x20, 0x8D, 0x03, 0x40,
-        0xA9, 0x00, 0x8D, 0x05, 0x20,
-        0x8D, 0x05, 0x20,
+        0xA9, 0x00, 0x8D, 0x05, 0x20, 0x8D, 0x05, 0x20,
         0xA9, 0x80, 0x8D, 0x00, 0x20,
         0xA9, 0x1E, 0x8D, 0x01, 0x20,
         0xB8, 0x50, 0xFD
@@ -170,12 +198,8 @@ static void nes_run_builtin_self_test_rom(void)
         0xA9, 0x02, 0x8D, 0x14, 0x40,
         0xA9, 0x01, 0x8D, 0x16, 0x40,
         0xA9, 0x00, 0x8D, 0x16, 0x40,
-        0x85, 0x02,
-        0xA2, 0x08,
-        0xAD, 0x16, 0x40,
-        0x4A,
-        0x26, 0x02,
-        0xCA, 0xD0, 0xF7,
+        0x85, 0x02, 0xA2, 0x08,
+        0xAD, 0x16, 0x40, 0x4A, 0x26, 0x02, 0xCA, 0xD0, 0xF7,
         0xA5, 0x02, 0x29, 0x80, 0xF0, 0x0F,
         0xA9, 0x88, 0x8D, 0x00, 0x40,
         0xA9, 0xAB, 0x8D, 0x02, 0x40,
@@ -199,9 +223,7 @@ static void nes_run_builtin_self_test_rom(void)
     memset(rom, 0, rom_sz);
 
     rom[0] = 'N'; rom[1] = 'E'; rom[2] = 'S'; rom[3] = 0x1A;
-    rom[4] = 1;
-    rom[5] = 1;
-    rom[6] = 0;
+    rom[4] = 1; rom[5] = 1; rom[6] = 0;
 
     prg = rom + 16U;
     chr = prg + 16384U;
@@ -224,7 +246,7 @@ static void nes_run_builtin_self_test_rom(void)
 }
 
 /* =========================================================================================
- * Dual-Drive Recursive .nes File Scanner (1: Onboard W25Q128 SPI Flash + 0: SD Card)
+ * Storage Utilities, ROM Runner & SD -> SPI Flash File Copier
  * ========================================================================================= */
 static uint8_t is_nes_extension(const char *fname)
 {
@@ -235,19 +257,6 @@ static uint8_t is_nes_extension(const char *fname)
             (ext[1] == 'n' || ext[1] == 'N') &&
             (ext[2] == 'e' || ext[2] == 'E') &&
             (ext[3] == 's' || ext[3] == 'S')) ? 1U : 0U;
-}
-
-static uint8_t rom_path_already_added(const char *full_path)
-{
-    uint16_t i;
-    for (i = 0; i < s_rom_count; i++)
-    {
-        if (strcmp(s_rom_list[i].full_path, full_path) == 0)
-        {
-            return 1U;
-        }
-    }
-    return 0U;
 }
 
 static void refresh_flash_free_space(void)
@@ -266,10 +275,164 @@ static void refresh_flash_free_space(void)
     g_nes_flash_free_kb = 0;
 }
 
+static void refresh_sd_mount(void)
+{
+    if (sd_init() == 0 && f_mount(fs[0], "0:", 1) == FR_OK)
+    {
+        g_nes_sd_mounted = 1;
+    }
+    else
+    {
+        g_nes_sd_mounted = 0;
+    }
+}
+
+static void ui_run_rom_by_path(const ui_layout_t *ly, const char *full_path)
+{
+    nes_err_t err;
+    uint8_t is_fls = (full_path[0] == '1') ? 1U : 0U;
+
+    ui_wait_touch_release();
+    if (is_fls)
+    {
+        ui_show_popup(ly, "\xD5\xFD\xD4\xDA\xB4\xD3SPI Flash\xBC\xD3\xD4\xD8...", "Loading from SPI Flash (1:)...", COL_TEXT_CYAN);
+    }
+    else
+    {
+        ui_show_popup(ly, "\xD5\xFD\xD4\xDA\xB4\xD3SD\xBF\xA8\xBC\xD3\xD4\xD8...", "Loading from SD Card (0:)...", COL_TEXT_OK);
+    }
+
+    err = nes_emu_run_file(full_path);
+    if (err != NES_OK)
+    {
+        if (err == NES_ERR_NOMEM)
+        {
+            ui_show_popup(ly, "\xC4\xDA\xB4\xE6\xB2\xBB\xD7\xE3!", "Out of Memory!", RED);
+        }
+        else if (err == NES_ERR_UNSUP_MAP)
+        {
+            ui_show_popup(ly, "\xD4\xDD\xB2\xBB\xD6\xA7\xB3\xD6\xB8\xC3 Mapper!", "Unsupported Mapper!", RED);
+        }
+        else
+        {
+            ui_show_popup(ly, "\xCE\xC4\xBC\xFE\xB6\xC1\xC8\xA1\xBB\xF2\xB8\xF1\xCA\xBD\xB4\xED\xCE\xF3!", "ROM File Read Error!", RED);
+        }
+        delay_ms(1200);
+    }
+
+    while (WK_UP == 1)
+    {
+        delay_ms(10);
+    }
+    ui_wait_touch_release();
+}
+
 /**
- * @brief   Recursively scan any directory on 0: (SD) or 1: (SPI Flash) up to MAX_SCAN_DEPTH
- *          Heap-allocates DIR/FILINFO in SRAMIN so MSP stack usage stays tiny!
+ * @brief   Copy any .nes file from SD Card (0:) into Onboard SPI Flash (1:/NES/<fname>)
+ * @retval  1 on success, 0 on failure
  */
+static uint8_t ui_copy_file_to_spiflash(const ui_layout_t *ly, const char *src_path, const char *fname,
+                                        uint32_t size_kb, char *out_dst_path)
+{
+    FIL     *fsrc = NULL;
+    FIL     *fdst = NULL;
+    uint8_t *buf  = NULL;
+    char     dst_path[MAX_PATH_LEN];
+    char     prog_zh[64];
+    char     prog_en[64];
+    uint32_t copied = 0;
+    uint32_t total  = 0;
+    uint8_t  last_pct = 255U;
+    UINT     br = 0, bw = 0;
+    uint8_t  ok = 0;
+
+    refresh_flash_free_space();
+    if (!g_nes_flash_mounted)
+    {
+        ui_show_popup(ly, "SPI Flash\xCE\xB4\xB9\xD2\xD4\xD8!", "SPI Flash Not Mounted!", RED);
+        delay_ms(1000);
+        return 0;
+    }
+
+    if (g_nes_flash_free_kb < size_kb + 16U)
+    {
+        ui_show_popup(ly, "Flash\xBF\xD5\xBC\xE4\xB2\xBB\xD7\xE3!", "Not Enough SPI Flash Space!", RED);
+        delay_ms(1100);
+        return 0;
+    }
+
+    f_mkdir("1:/NES");
+    snprintf(dst_path, sizeof(dst_path), "1:/NES/%s", fname);
+    if (out_dst_path != NULL)
+    {
+        strncpy(out_dst_path, dst_path, MAX_PATH_LEN - 1);
+        out_dst_path[MAX_PATH_LEN - 1] = '\0';
+    }
+
+    fsrc = (FIL *)    mymalloc(SRAMIN, sizeof(FIL));
+    fdst = (FIL *)    mymalloc(SRAMIN, sizeof(FIL));
+    buf  = (uint8_t *)mymalloc(SRAMEX, 4096U);
+
+    if (fsrc && fdst && buf && f_open(fsrc, src_path, FA_READ) == FR_OK)
+    {
+        total = fsrc->obj.objsize;
+        if (f_open(fdst, dst_path, FA_WRITE | FA_CREATE_ALWAYS) == FR_OK)
+        {
+            ok = 1;
+            while (copied < total)
+            {
+                uint8_t pct = (total > 0) ? (uint8_t)((copied * 100UL) / total) : 100U;
+                if (pct != last_pct && (pct % 10U == 0U || copied == 0U))
+                {
+                    last_pct = pct;
+                    snprintf(prog_zh, sizeof(prog_zh), "\xD5\xFD\xD4\xDA\xBF\xBD\xC8\xEBSPI Flash... %u%%", (unsigned)pct);
+                    snprintf(prog_en, sizeof(prog_en), "Copying to SPI Flash... %u%%", (unsigned)pct);
+                    ui_show_popup(ly, prog_zh, prog_en, COL_TEXT_CYAN);
+                }
+
+                if (f_read(fsrc, buf, 4096U, &br) != FR_OK || br == 0U) { ok = 0; break; }
+                if (f_write(fdst, buf, br, &bw) != FR_OK || bw != br)   { ok = 0; break; }
+                copied += bw;
+            }
+            f_close(fdst);
+            if (!ok) f_unlink(dst_path);
+        }
+        f_close(fsrc);
+    }
+
+    myfree(SRAMEX, buf);
+    myfree(SRAMIN, fdst);
+    myfree(SRAMIN, fsrc);
+    refresh_flash_free_space();
+
+    if (ok)
+    {
+        ui_show_popup(ly, "\xD2\xD1\xB4\xE6\xC8\xEB 1:/NES !", "Saved to 1:/NES on SPI Flash!", COL_TEXT_OK);
+    }
+    else
+    {
+        ui_show_popup(ly, "\xBF\xBD\xB1\xB4\xCA\xA7\xB0\xDC!", "Copy to SPI Flash Failed!", RED);
+    }
+    delay_ms(900);
+    return ok;
+}
+
+/* =========================================================================================
+ * Dual-Drive Recursive .nes File Scanner (1: Onboard W25Q128 SPI Flash + 0: SD Card)
+ * ========================================================================================= */
+static uint8_t rom_path_already_added(const char *full_path)
+{
+    uint16_t i;
+    for (i = 0; i < s_rom_count; i++)
+    {
+        if (strcmp(s_rom_list[i].full_path, full_path) == 0)
+        {
+            return 1U;
+        }
+    }
+    return 0U;
+}
+
 static void scan_dir_tree(const char *dir_path, uint8_t is_flash, uint8_t depth)
 {
     DIR     *dir_obj;
@@ -294,7 +457,6 @@ static void scan_dir_tree(const char *dir_path, uint8_t is_flash, uint8_t depth)
 
     if (f_opendir(dir_obj, dir_path) == FR_OK)
     {
-        /* First pass: collect .nes files in this directory */
         while (s_rom_count < MAX_ROM_ENTRIES)
         {
             size_t dlen;
@@ -319,7 +481,6 @@ static void scan_dir_tree(const char *dir_path, uint8_t is_flash, uint8_t depth)
 
             if (finfo->fattrib & AM_DIR)
             {
-                /* Skip Windows system recycle/volume metadata folders */
                 if ((finfo->fattrib & (AM_HID | AM_SYS)) == 0 &&
                     strcmp(finfo->fname, "System Volume Information") != 0 &&
                     depth < MAX_SCAN_DEPTH)
@@ -360,47 +521,586 @@ static void nes_scan_all_roms(void)
     s_top_idx           = 0;
     s_del_confirm_armed = 0;
 
-    /* 1. Refresh Onboard W25Q128 SPI Flash (1:) & scan all directories */
     refresh_flash_free_space();
     if (g_nes_flash_mounted && s_drive_filter != DRIVE_FILTER_SD)
     {
-        /* Prioritize 1:/NES first, then full 1:/ directory tree */
         scan_dir_tree("1:/NES", 1U, 1U);
         scan_dir_tree("1:/",    1U, 0U);
     }
 
-    /* 2. Remount TF/SD Card (0:) for hot-plug & scan all directories */
-    if (sd_init() == 0 && f_mount(fs[0], "0:", 1) == FR_OK)
+    refresh_sd_mount();
+    if (g_nes_sd_mounted && s_drive_filter != DRIVE_FILTER_FLASH)
     {
-        g_nes_sd_mounted = 1;
-        if (s_drive_filter != DRIVE_FILTER_FLASH)
-        {
-            scan_dir_tree("0:/NES",  0U, 1U);
-            scan_dir_tree("0:/GAME", 0U, 1U);
-            scan_dir_tree("0:/",     0U, 0U);
-        }
-    }
-    else
-    {
-        g_nes_sd_mounted = 0;
+        scan_dir_tree("0:/NES",  0U, 1U);
+        scan_dir_tree("0:/GAME", 0U, 1U);
+        scan_dir_tree("0:/",     0U, 0U);
     }
 }
 
 /* =========================================================================================
- * Adaptive Console UI Layout & Rendering
+ * Interactive Folder-by-Folder File Browser Dialog (SD Card 0: & Onboard SPI Flash 1:)
  * ========================================================================================= */
+#define MAX_DLG_ENTRIES     128
+#define DLG_ITEM_PARENT     0U  /* .. [Parent Directory] */
+#define DLG_ITEM_SWITCH_DRV 1U  /* Switch between 0:/ (SD) and 1:/ (SPI Flash) */
+#define DLG_ITEM_DIR        2U  /* Subfolder */
+#define DLG_ITEM_NES        3U  /* .nes Game File */
+
 typedef struct
 {
+    char     name[MAX_NAME_LEN];
+    uint32_t size_kb;
+    uint8_t  type;
+} dlg_entry_t;
+
+typedef struct
+{
+    uint16_t x0, y0, x1, y1;
     uint16_t hdr_h;
-    uint16_t sta_h;
+    uint16_t path_h;
     uint16_t ftr_h;
     uint16_t row_h;
     uint16_t list_y;
-    uint16_t rows_per_page;
+    uint16_t rows_vis;
+    uint16_t close_x0;
     uint8_t  fsize;
-    uint8_t  hdr_fsize;
-} ui_layout_t;
+} dlg_geom_t;
 
+static uint8_t dlg_is_root_path(const char *path)
+{
+    size_t len = strlen(path);
+    return (len <= 3U) ? 1U : 0U; /* "0:/" or "1:/" */
+}
+
+static void dlg_step_parent_dir(char *path)
+{
+    size_t len = strlen(path);
+    if (len <= 3U) return;
+    if (path[len - 1U] == '/')
+    {
+        path[len - 1U] = '\0';
+        len--;
+    }
+    while (len > 3U && path[len - 1U] != '/')
+    {
+        len--;
+    }
+    if (len <= 3U)
+    {
+        path[2] = '/';
+        path[3] = '\0';
+    }
+    else
+    {
+        path[len - 1U] = '\0';
+    }
+}
+
+static uint16_t dlg_load_dir_entries(const char *cur_dir, dlg_entry_t *entries)
+{
+    DIR     *dir_obj = (DIR *)    mymalloc(SRAMIN, sizeof(DIR));
+    FILINFO *finfo   = (FILINFO *)mymalloc(SRAMIN, sizeof(FILINFO));
+    uint16_t cnt     = 0;
+
+    if (!dir_obj || !finfo)
+    {
+        myfree(SRAMIN, dir_obj);
+        myfree(SRAMIN, finfo);
+        return 0;
+    }
+
+    /* Row 0: Parent directory [..] when inside a subfolder, or quick Drive Switcher at root */
+    if (!dlg_is_root_path(cur_dir))
+    {
+        entries[cnt].type    = DLG_ITEM_PARENT;
+        entries[cnt].size_kb = 0;
+        strcpy(entries[cnt].name, "..");
+        cnt++;
+    }
+    else
+    {
+        entries[cnt].type    = DLG_ITEM_SWITCH_DRV;
+        entries[cnt].size_kb = 0;
+        strcpy(entries[cnt].name, (cur_dir[0] == '0') ? "1:/" : "0:/");
+        cnt++;
+    }
+
+    if (f_opendir(dir_obj, cur_dir) == FR_OK)
+    {
+        /* Pass 1: Add all visible subdirectories first */
+        while (cnt < MAX_DLG_ENTRIES)
+        {
+            if (f_readdir(dir_obj, finfo) != FR_OK || finfo->fname[0] == 0) break;
+            if (finfo->fname[0] == '.') continue;
+            if ((finfo->fattrib & AM_DIR) &&
+                (finfo->fattrib & (AM_HID | AM_SYS)) == 0 &&
+                strcmp(finfo->fname, "System Volume Information") != 0)
+            {
+                entries[cnt].type    = DLG_ITEM_DIR;
+                entries[cnt].size_kb = 0;
+                strncpy(entries[cnt].name, finfo->fname, MAX_NAME_LEN - 1);
+                entries[cnt].name[MAX_NAME_LEN - 1] = '\0';
+                cnt++;
+            }
+        }
+
+        /* Pass 2: Rewind directory and add all .nes files */
+        f_rewinddir(dir_obj);
+        while (cnt < MAX_DLG_ENTRIES)
+        {
+            if (f_readdir(dir_obj, finfo) != FR_OK || finfo->fname[0] == 0) break;
+            if (finfo->fname[0] == '.') continue;
+            if ((finfo->fattrib & AM_DIR) == 0 && is_nes_extension(finfo->fname))
+            {
+                entries[cnt].type    = DLG_ITEM_NES;
+                entries[cnt].size_kb = (uint32_t)((finfo->fsize + 1023U) / 1024U);
+                strncpy(entries[cnt].name, finfo->fname, MAX_NAME_LEN - 1);
+                entries[cnt].name[MAX_NAME_LEN - 1] = '\0';
+                cnt++;
+            }
+        }
+        f_closedir(dir_obj);
+    }
+
+    myfree(SRAMIN, finfo);
+    myfree(SRAMIN, dir_obj);
+    return cnt;
+}
+
+static void dlg_compute_geom(dlg_geom_t *g)
+{
+    uint16_t mx = (lcddev.width >= 700) ? 16U : 4U;
+    uint16_t my = (lcddev.height >= 400) ? 14U : 4U;
+
+    g->x0     = mx;
+    g->y0     = my;
+    g->x1     = (uint16_t)(lcddev.width - 1U - mx);
+    g->y1     = (uint16_t)(lcddev.height - 1U - my);
+    g->fsize  = (lcddev.width >= 480) ? 16U : 12U;
+    g->hdr_h  = (lcddev.width >= 700) ? 38U : 28U;
+    g->path_h = (lcddev.width >= 700) ? 26U : 20U;
+    g->ftr_h  = (lcddev.width >= 700) ? 48U : 38U;
+    g->row_h  = (lcddev.width >= 700) ? 32U : 24U;
+    g->list_y = (uint16_t)(g->y0 + g->hdr_h + g->path_h);
+    g->rows_vis = (uint16_t)((g->y1 - g->list_y - g->ftr_h + 1U) / g->row_h);
+    if (g->rows_vis == 0) g->rows_vis = 1;
+    g->close_x0 = (uint16_t)(g->x1 - ((lcddev.width >= 700) ? 84U : 56U));
+}
+
+static void dlg_draw_chrome(const dlg_geom_t *g, const char *cur_dir, uint16_t item_cnt)
+{
+    static const char *const btns_en[6] = { "UP..", "DRIVE", "PG-", "PG+", "TO-FLS", "OPEN" };
+    /* GBK: 上级, 切盘, 上页, 下页, 拷入FLS, 打开 */
+    static const char *const btns_zh[6] = {
+        "\xC9\xCF\xBC\xB6", "\xC7\xD0\xC5\xCC", "\xC9\xCF\xD2\xB3",
+        "\xCF\xC2\xD2\xB3", "\xBF\xBD\xC8\xEB" "FLS", "\xB4\xF2\xBF\xAA"
+    };
+    char path_bar[MAX_PATH_LEN + 24];
+    uint16_t dw    = (uint16_t)(g->x1 - g->x0 + 1U);
+    uint16_t ftr_y = (uint16_t)(g->y1 - g->ftr_h + 1U);
+    uint16_t btn_w = (uint16_t)((dw - 4U) / 6U);
+    uint8_t  i;
+
+    /* Outer double border */
+    lcd_draw_rectangle(g->x0, g->y0, g->x1, g->y1, COL_TEXT_CYAN);
+    lcd_draw_rectangle((uint16_t)(g->x0 + 1U), (uint16_t)(g->y0 + 1U),
+                       (uint16_t)(g->x1 - 1U), (uint16_t)(g->y1 - 1U), COL_BTN_BORDER);
+
+    /* Dialog Title Bar + Top-Right [CLOSE] button */
+    lcd_fill((uint16_t)(g->x0 + 2U), (uint16_t)(g->y0 + 2U),
+             (uint16_t)(g->x1 - 2U), (uint16_t)(g->y0 + g->hdr_h - 1U), COL_DLG_HDR_BG);
+    ui_draw_text((uint16_t)(g->x0 + 10U), (uint16_t)(g->y0 + (g->hdr_h - g->fsize) / 2U),
+                 (uint16_t)(g->close_x0 - g->x0 - 16U), g->fsize,
+                 g_nes_font_avail
+                     ? "\xCE\xC4\xBC\xFE\xE4\xAF\xC0\xC0\xB6\xD4\xBB\xB0\xBF\xF2 (SD\xBF\xA8 / \xB0\xE5\xD4\xD8" "Flash)"
+                     : "FILE BROWSER (0: SD Card / 1: SPI Flash)",
+                 COL_TEXT_MAIN);
+
+    lcd_fill(g->close_x0, (uint16_t)(g->y0 + 5U),
+             (uint16_t)(g->x1 - 6U), (uint16_t)(g->y0 + g->hdr_h - 4U), COL_BTN_CLOSE);
+    lcd_draw_rectangle(g->close_x0, (uint16_t)(g->y0 + 5U),
+                       (uint16_t)(g->x1 - 6U), (uint16_t)(g->y0 + g->hdr_h - 4U), WHITE);
+    {
+        const char *cls = g_nes_font_avail ? "\xB9\xD8\xB1\xD5" : "CLOSE";
+        uint16_t cw = (uint16_t)(strlen(cls) * (g->fsize / 2U));
+        uint16_t bw = (uint16_t)(g->x1 - 6U - g->close_x0 + 1U);
+        ui_draw_text((uint16_t)(g->close_x0 + (bw > cw ? (bw - cw) / 2U : 2U)),
+                     (uint16_t)(g->y0 + (g->hdr_h - g->fsize) / 2U), bw, g->fsize, cls, WHITE);
+    }
+
+    /* Current Directory Path Strip */
+    lcd_fill((uint16_t)(g->x0 + 2U), (uint16_t)(g->y0 + g->hdr_h),
+             (uint16_t)(g->x1 - 2U), (uint16_t)(g->list_y - 1U), COL_STATUS_BG);
+    if (g_nes_font_avail)
+    {
+        snprintf(path_bar, sizeof(path_bar), "\xC2\xB7\xBE\xB6: %s  (%u)", cur_dir, (unsigned)item_cnt);
+    }
+    else
+    {
+        snprintf(path_bar, sizeof(path_bar), "PATH: %s  (%u)", cur_dir, (unsigned)item_cnt);
+    }
+    ui_draw_text((uint16_t)(g->x0 + 10U), (uint16_t)(g->y0 + g->hdr_h + (g->path_h - g->fsize) / 2U),
+                 (uint16_t)(dw - 20U), g->fsize, path_bar, COL_TEXT_GOLD);
+
+    /* Dialog Footer 6-Button Toolbar */
+    lcd_fill((uint16_t)(g->x0 + 2U), ftr_y, (uint16_t)(g->x1 - 2U), (uint16_t)(g->y1 - 2U), COL_STATUS_BG);
+    for (i = 0; i < 6; i++)
+    {
+        uint16_t bx0 = (uint16_t)(g->x0 + 4U + i * btn_w);
+        uint16_t bx1 = (uint16_t)((i == 5) ? (g->x1 - 4U) : (bx0 + btn_w - 5U));
+        uint16_t bg  = (i == 5) ? COL_BTN_START : ((i == 4) ? COL_BTN_FLASH : COL_BTN_BG);
+        const char *cap = g_nes_font_avail ? btns_zh[i] : btns_en[i];
+        uint16_t tw = (uint16_t)(strlen(cap) * (g->fsize / 2U));
+        uint16_t tx = (uint16_t)(bx0 + ((bx1 - bx0 + 1U > tw) ? ((bx1 - bx0 + 1U - tw) / 2U) : 2U));
+        uint16_t ty = (uint16_t)(ftr_y + (g->ftr_h - g->fsize) / 2U);
+
+        lcd_fill(bx0, (uint16_t)(ftr_y + 4U), bx1, (uint16_t)(g->y1 - 4U), bg);
+        lcd_draw_rectangle(bx0, (uint16_t)(ftr_y + 4U), bx1, (uint16_t)(g->y1 - 4U), COL_BTN_BORDER);
+        ui_draw_text(tx, ty, (uint16_t)(bx1 - bx0), g->fsize, cap, COL_TEXT_MAIN);
+    }
+}
+
+static void dlg_draw_entries(const dlg_geom_t *g, const dlg_entry_t *entries, uint16_t cnt,
+                             int16_t sel_idx, int16_t *io_top_idx)
+{
+    uint16_t r;
+    uint16_t list_end_y = (uint16_t)(g->y1 - g->ftr_h);
+    uint16_t cw = (uint16_t)(g->fsize / 2U);
+
+    if (sel_idx < *io_top_idx)
+    {
+        *io_top_idx = sel_idx;
+    }
+    else if (sel_idx >= *io_top_idx + (int16_t)g->rows_vis)
+    {
+        *io_top_idx = (int16_t)(sel_idx - (int16_t)g->rows_vis + 1);
+    }
+
+    for (r = 0; r < g->rows_vis; r++)
+    {
+        int16_t  idx = (int16_t)(*io_top_idx + (int16_t)r);
+        uint16_t y0  = (uint16_t)(g->list_y + r * g->row_h);
+        uint16_t y1  = (uint16_t)(y0 + g->row_h - 1U);
+
+        if (idx < (int16_t)cnt)
+        {
+            uint16_t bg = (idx == sel_idx) ? COL_ROW_SEL : ((r & 1U) ? COL_ROW_ODD : COL_ROW_EVEN);
+            uint16_t ty = (uint16_t)(y0 + (g->row_h - g->fsize) / 2U);
+            uint16_t lx = (uint16_t)(g->x0 + 10U);
+            uint16_t name_x = (uint16_t)(lx + 6U * cw);
+            uint16_t right_w = (uint16_t)(7U * cw);
+
+            lcd_fill((uint16_t)(g->x0 + 2U), y0, (uint16_t)(g->x1 - 2U), y1, bg);
+
+            if (entries[idx].type == DLG_ITEM_PARENT)
+            {
+                lcd_show_string(lx, ty, (uint16_t)(5U * cw), g->fsize, g->fsize, "[..]", COL_TEXT_GOLD);
+                ui_draw_text(name_x, ty, (uint16_t)(g->x1 - name_x - 8U), g->fsize,
+                             g_nes_font_avail
+                                 ? ".. [\xB7\xB5\xBB\xD8\xC9\xCF\xD2\xBB\xBC\xB6\xC4\xBF\xC2\xBC]"
+                                 : ".. [Parent Directory]",
+                             COL_TEXT_GOLD);
+            }
+            else if (entries[idx].type == DLG_ITEM_SWITCH_DRV)
+            {
+                const char *sw_txt = (entries[idx].name[0] == '1')
+                    ? (g_nes_font_avail ? "[\xC7\xD0\xBB\xBB\xB5\xBD 1: \xB0\xE5\xD4\xD8SPI Flash]" : "[Switch to 1: Onboard SPI Flash]")
+                    : (g_nes_font_avail ? "[\xC7\xD0\xBB\xBB\xB5\xBD 0: TF/SD\xB4\xE6\xB4\xA2\xBF\xA8]" : "[Switch to 0: TF/SD Card]");
+                lcd_show_string(lx, ty, (uint16_t)(5U * cw), g->fsize, g->fsize, "[DRV]", COL_TEXT_CYAN);
+                ui_draw_text(name_x, ty, (uint16_t)(g->x1 - name_x - 8U), g->fsize, sw_txt, COL_TEXT_CYAN);
+            }
+            else if (entries[idx].type == DLG_ITEM_DIR)
+            {
+                const char *dtag = g_nes_font_avail ? "<\xC4\xBF\xC2\xBC>" : "<DIR>";
+                lcd_show_string(lx, ty, (uint16_t)(5U * cw), g->fsize, g->fsize, "[DIR]", COL_TEXT_ORANGE);
+                ui_draw_text(name_x, ty, (uint16_t)(g->x1 - name_x - right_w - 6U), g->fsize,
+                             entries[idx].name, (idx == sel_idx) ? COL_TEXT_GOLD : COL_TEXT_MAIN);
+                ui_draw_text((uint16_t)(g->x1 - right_w - 4U), ty, right_w, g->fsize, dtag, COL_TEXT_ORANGE);
+            }
+            else /* DLG_ITEM_NES */
+            {
+                char sz_str[16];
+                lcd_show_string(lx, ty, (uint16_t)(5U * cw), g->fsize, g->fsize, "[NES]", COL_TEXT_OK);
+                ui_draw_text(name_x, ty, (uint16_t)(g->x1 - name_x - right_w - 6U), g->fsize,
+                             entries[idx].name, (idx == sel_idx) ? COL_TEXT_GOLD : COL_TEXT_MAIN);
+                snprintf(sz_str, sizeof(sz_str), "%4uKB", (unsigned)entries[idx].size_kb);
+                lcd_show_string((uint16_t)(g->x1 - right_w - 4U), ty, right_w, g->fsize, g->fsize, sz_str, COL_TEXT_DIM);
+            }
+        }
+        else
+        {
+            lcd_fill((uint16_t)(g->x0 + 2U), y0, (uint16_t)(g->x1 - 2U), y1, COL_BG);
+        }
+    }
+
+    if (g->list_y + g->rows_vis * g->row_h <= list_end_y)
+    {
+        lcd_fill((uint16_t)(g->x0 + 2U), (uint16_t)(g->list_y + g->rows_vis * g->row_h),
+                 (uint16_t)(g->x1 - 2U), list_end_y, COL_BG);
+    }
+
+    if (cnt <= 1U)
+    {
+        ui_draw_text((uint16_t)(g->x0 + 16U), (uint16_t)(g->list_y + g->row_h + 10U),
+                     (uint16_t)(g->x1 - g->x0 - 32U), g->fsize,
+                     g_nes_font_avail
+                         ? "\xB4\xCB\xC4\xBF\xC2\xBC\xCF\xC2\xC3\xBB\xD3\xD0\xD7\xD3\xCE\xC4\xBC\xFE\xBC\xD0\xBB\xF2 .nes \xCE\xC4\xBC\xFE"
+                         : "No subfolders or .nes files in this directory.",
+                     COL_TEXT_DIM);
+    }
+}
+
+static void ui_open_file_dialog(const ui_layout_t *ly)
+{
+    dlg_entry_t *entries;
+    dlg_geom_t   g;
+    char         cur_dir[MAX_PATH_LEN];
+    char         full_path[MAX_PATH_LEN];
+    uint16_t     cnt = 0;
+    int16_t      sel = 0;
+    int16_t      top = 0;
+    uint8_t      last_pad = 0xFFU;
+    uint8_t      touch_down = 1U;
+    uint8_t      need_rescan_lobby = 0U;
+
+    entries = (dlg_entry_t *)mymalloc(SRAMIN, sizeof(dlg_entry_t) * MAX_DLG_ENTRIES);
+    if (!entries) return;
+
+    refresh_sd_mount();
+    refresh_flash_free_space();
+    strcpy(cur_dir, g_nes_sd_mounted ? "0:/" : "1:/");
+
+    dlg_compute_geom(&g);
+    cnt = dlg_load_dir_entries(cur_dir, entries);
+    ui_wait_touch_release();
+    dlg_draw_chrome(&g, cur_dir, cnt);
+    dlg_draw_entries(&g, entries, cnt, sel, &top);
+
+    while (1)
+    {
+        uint8_t key;
+        uint8_t cur_pad = 0;
+        uint8_t new_pad;
+        uint8_t do_activate = 0;
+        uint8_t do_parent   = 0;
+        uint8_t do_sw_drv   = 0;
+        uint8_t do_copy_fls = 0;
+
+        while ((usbx.bDeviceState & 0xC0U) == 0x40U) { usbapp_pulling(); }
+        usbapp_pulling();
+
+        if (usbx.hdevclass == 4)      cur_pad = fcpad.ctrlval;
+        else if (usbx.hdevclass == 3) { KEYBRD_FCPAD_Decode(NULL, 0); cur_pad = (uint8_t)(fcpad.ctrlval | fcpad1.ctrlval); }
+        new_pad  = (uint8_t)(cur_pad & (uint8_t)(~last_pad));
+        last_pad = cur_pad;
+
+        key = key_scan(0);
+        if (g_nes_tpad_avail && tpad_scan(0))
+        {
+            break;
+        }
+
+        if ((key == KEY2_PRES || (new_pad & NES_PAD_UP)) && cnt > 0)
+        {
+            sel = (sel > 0) ? (int16_t)(sel - 1) : (int16_t)(cnt - 1);
+            dlg_draw_entries(&g, entries, cnt, sel, &top);
+        }
+        else if ((key == KEY1_PRES || (new_pad & NES_PAD_DOWN)) && cnt > 0)
+        {
+            sel = (sel + 1 < (int16_t)cnt) ? (int16_t)(sel + 1) : 0;
+            dlg_draw_entries(&g, entries, cnt, sel, &top);
+        }
+        else if ((new_pad & NES_PAD_LEFT) && cnt > 0)
+        {
+            sel -= (int16_t)g.rows_vis;
+            if (sel < 0) sel = 0;
+            dlg_draw_entries(&g, entries, cnt, sel, &top);
+        }
+        else if ((new_pad & NES_PAD_RIGHT) && cnt > 0)
+        {
+            sel += (int16_t)g.rows_vis;
+            if (sel >= (int16_t)cnt) sel = (int16_t)(cnt - 1);
+            dlg_draw_entries(&g, entries, cnt, sel, &top);
+        }
+        else if (key == KEY0_PRES || (new_pad & (NES_PAD_A | NES_PAD_START)))
+        {
+            do_activate = 1;
+        }
+        else if (new_pad & NES_PAD_B)
+        {
+            if (dlg_is_root_path(cur_dir)) break;
+            do_parent = 1;
+        }
+        else if (new_pad & NES_PAD_SELECT)
+        {
+            do_sw_drv = 1;
+        }
+
+        /* Touchscreen handling inside File Dialog */
+        tp_dev.scan(0);
+        if (tp_dev.sta & TP_PRES_DOWN)
+        {
+            if (!touch_down && tp_dev.x[0] < lcddev.width && tp_dev.y[0] < lcddev.height)
+            {
+                uint16_t tx = tp_dev.x[0];
+                uint16_t ty = tp_dev.y[0];
+                touch_down = 1U;
+
+                /* Tap outside modal dialog or on [CLOSE] button closes dialog */
+                if (tx < g.x0 || tx > g.x1 || ty < g.y0 || ty > g.y1 ||
+                    (ty <= g.y0 + g.hdr_h && tx >= g.close_x0))
+                {
+                    break;
+                }
+                else if (ty >= g.y1 - g.ftr_h + 1U)
+                {
+                    uint16_t dw = (uint16_t)(g.x1 - g.x0 + 1U);
+                    uint8_t bidx = (uint8_t)(((tx - g.x0) * 6U) / dw);
+                    if (bidx == 0)      do_parent   = 1;
+                    else if (bidx == 1) do_sw_drv   = 1;
+                    else if (bidx == 2 && cnt > 0)
+                    {
+                        sel -= (int16_t)g.rows_vis;
+                        if (sel < 0) sel = 0;
+                        dlg_draw_entries(&g, entries, cnt, sel, &top);
+                    }
+                    else if (bidx == 3 && cnt > 0)
+                    {
+                        sel += (int16_t)g.rows_vis;
+                        if (sel >= (int16_t)cnt) sel = (int16_t)(cnt - 1);
+                        dlg_draw_entries(&g, entries, cnt, sel, &top);
+                    }
+                    else if (bidx == 4) do_copy_fls = 1;
+                    else if (bidx == 5) do_activate = 1;
+                }
+                else if (ty >= g.list_y && cnt > 0)
+                {
+                    int16_t tapped = (int16_t)(top + (int16_t)((ty - g.list_y) / g.row_h));
+                    if (tapped >= 0 && tapped < (int16_t)cnt)
+                    {
+                        /* Folders / [..] / [DRV] navigate immediately on single tap! */
+                        if (entries[tapped].type != DLG_ITEM_NES)
+                        {
+                            sel = tapped;
+                            do_activate = 1;
+                        }
+                        else if (tapped == sel)
+                        {
+                            do_activate = 1;
+                        }
+                        else
+                        {
+                            sel = tapped;
+                            dlg_draw_entries(&g, entries, cnt, sel, &top);
+                        }
+                    }
+                }
+            }
+        }
+        else
+        {
+            touch_down = 0U;
+        }
+
+        if (do_parent && !dlg_is_root_path(cur_dir))
+        {
+            dlg_step_parent_dir(cur_dir);
+            sel = 0; top = 0;
+            cnt = dlg_load_dir_entries(cur_dir, entries);
+            dlg_draw_chrome(&g, cur_dir, cnt);
+            dlg_draw_entries(&g, entries, cnt, sel, &top);
+        }
+        else if (do_sw_drv)
+        {
+            if (cur_dir[0] == '0')
+            {
+                refresh_flash_free_space();
+                strcpy(cur_dir, "1:/");
+            }
+            else
+            {
+                refresh_sd_mount();
+                strcpy(cur_dir, "0:/");
+            }
+            sel = 0; top = 0;
+            cnt = dlg_load_dir_entries(cur_dir, entries);
+            dlg_draw_chrome(&g, cur_dir, cnt);
+            dlg_draw_entries(&g, entries, cnt, sel, &top);
+        }
+        else if (do_copy_fls && cnt > 0 && entries[sel].type == DLG_ITEM_NES && cur_dir[0] == '0')
+        {
+            size_t dlen = strlen(cur_dir);
+            snprintf(full_path, sizeof(full_path),
+                     (cur_dir[dlen - 1U] == '/') ? "%s%s" : "%s/%s",
+                     cur_dir, entries[sel].name);
+            if (ui_copy_file_to_spiflash(ly, full_path, entries[sel].name, entries[sel].size_kb, NULL))
+            {
+                need_rescan_lobby = 1U;
+            }
+            dlg_draw_chrome(&g, cur_dir, cnt);
+            dlg_draw_entries(&g, entries, cnt, sel, &top);
+        }
+        else if (do_activate && cnt > 0)
+        {
+            uint8_t et = entries[sel].type;
+            if (et == DLG_ITEM_PARENT)
+            {
+                dlg_step_parent_dir(cur_dir);
+                sel = 0; top = 0;
+                cnt = dlg_load_dir_entries(cur_dir, entries);
+                dlg_draw_chrome(&g, cur_dir, cnt);
+                dlg_draw_entries(&g, entries, cnt, sel, &top);
+            }
+            else if (et == DLG_ITEM_SWITCH_DRV)
+            {
+                if (cur_dir[0] == '0') { refresh_flash_free_space(); strcpy(cur_dir, "1:/"); }
+                else                   { refresh_sd_mount();         strcpy(cur_dir, "0:/"); }
+                sel = 0; top = 0;
+                cnt = dlg_load_dir_entries(cur_dir, entries);
+                dlg_draw_chrome(&g, cur_dir, cnt);
+                dlg_draw_entries(&g, entries, cnt, sel, &top);
+            }
+            else if (et == DLG_ITEM_DIR)
+            {
+                size_t dlen = strlen(cur_dir);
+                if (dlen + strlen(entries[sel].name) + 2U < MAX_PATH_LEN)
+                {
+                    if (cur_dir[dlen - 1U] != '/') strcat(cur_dir, "/");
+                    strcat(cur_dir, entries[sel].name);
+                    sel = 0; top = 0;
+                    cnt = dlg_load_dir_entries(cur_dir, entries);
+                    dlg_draw_chrome(&g, cur_dir, cnt);
+                    dlg_draw_entries(&g, entries, cnt, sel, &top);
+                }
+            }
+            else if (et == DLG_ITEM_NES)
+            {
+                size_t dlen = strlen(cur_dir);
+                snprintf(full_path, sizeof(full_path),
+                         (cur_dir[dlen - 1U] == '/') ? "%s%s" : "%s/%s",
+                         cur_dir, entries[sel].name);
+                ui_run_rom_by_path(ly, full_path);
+                last_pad = 0xFFU;
+                lcd_clear(COL_BG);
+                dlg_draw_chrome(&g, cur_dir, cnt);
+                dlg_draw_entries(&g, entries, cnt, sel, &top);
+            }
+        }
+
+        delay_ms(10);
+    }
+
+    ui_wait_touch_release();
+    myfree(SRAMIN, entries);
+    if (need_rescan_lobby)
+    {
+        nes_scan_all_roms();
+    }
+}
+
+/* =========================================================================================
+ * Adaptive Main Console Lobby Layout & Rendering
+ * ========================================================================================= */
 static void ui_compute_layout(ui_layout_t *ly)
 {
     if (lcddev.width >= 700)        /* 800x480 4.3" NT35510 / 7" SSD1963 Capacitive Landscape */
@@ -515,7 +1215,6 @@ static void ui_draw_footer_buttons(const ui_layout_t *ly)
     const char *fls_btn_zh;
     uint16_t    fls_btn_bg = COL_BTN_FLASH;
 
-    /* Button #3 adapts dynamically to selected ROM's drive (SD -> Copy to Flash; Flash -> Delete from Flash) */
     if (s_rom_count > 0 && s_rom_list[s_sel_idx].is_flash)
     {
         if (s_del_confirm_armed)
@@ -539,11 +1238,11 @@ static void ui_draw_footer_buttons(const ui_layout_t *ly)
     }
 
     {
-        const char *labels_en[7] = { "PREV", "NEXT", "VOL", fls_btn_en, "SCAN", "DEMO", "PLAY" };
-        /* GBK: 上页, 下页, 音量, 拷入FLS/删FLS, 刷新, 自检, 开始 */
+        const char *labels_en[7] = { "BROWSE", "PREV", "NEXT", "VOL", fls_btn_en, "DEMO", "PLAY" };
+        /* GBK: 浏览, 上页, 下页, 音量, 拷入FLS/删FLS, 自检, 开始 */
         const char *labels_zh[7] = {
-            "\xC9\xCF\xD2\xB3", "\xCF\xC2\xD2\xB3", "\xD2\xF4\xC1\xBF",
-            fls_btn_zh, "\xCB\xA2\xD0\xC2", "\xD7\xD4\xBC\xEC", "\xBF\xAA\xCA\xBC"
+            "\xE4\xAF\xC0\xC0", "\xC9\xCF\xD2\xB3", "\xCF\xC2\xD2\xB3",
+            "\xD2\xF4\xC1\xBF", fls_btn_zh, "\xD7\xD4\xBC\xEC", "\xBF\xAA\xCA\xBC"
         };
         uint16_t y0    = (uint16_t)(lcddev.height - ly->ftr_h);
         uint16_t btn_w = (uint16_t)(lcddev.width / 7U);
@@ -555,7 +1254,9 @@ static void ui_draw_footer_buttons(const ui_layout_t *ly)
         {
             uint16_t bx0 = (uint16_t)(i * btn_w + 2U);
             uint16_t bx1 = (uint16_t)((i == 6) ? (lcddev.width - 3U) : ((i + 1U) * btn_w - 3U));
-            uint16_t bg  = (i == 6) ? COL_BTN_START : ((i == 3) ? fls_btn_bg : COL_BTN_BG);
+            uint16_t bg  = (i == 6) ? COL_BTN_START
+                         : ((i == 0) ? COL_BTN_BROWSE
+                         : ((i == 4) ? fls_btn_bg : COL_BTN_BG));
             const char *cap = g_nes_font_avail ? labels_zh[i] : labels_en[i];
             uint16_t tw  = (uint16_t)(strlen(cap) * (ly->fsize / 2U));
             uint16_t tx  = (uint16_t)(bx0 + ((bx1 - bx0 + 1U > tw) ? ((bx1 - bx0 + 1U - tw) / 2U) : 2U));
@@ -578,20 +1279,19 @@ static void ui_draw_rom_list(const ui_layout_t *ly)
         lcd_fill(0, ly->list_y, lcddev.width - 1, list_bottom, COL_BG);
         if (g_nes_font_avail)
         {
-            /* GBK: 未找到 .nes 游戏文件! 支持TF卡(0:)与板载Flash(1:)任意目录 */
             ui_draw_text(12, ly->list_y + 24, lcddev.width - 24, ly->fsize,
                          "\xCE\xB4\xD5\xD2\xB5\xBD .nes \xD3\xCE\xCF\xB7\xCE\xC4\xBC\xFE!", COL_TEXT_GOLD);
             ui_draw_text(12, ly->list_y + 24 + ly->row_h, lcddev.width - 24, ly->fsize,
-                         "\xD6\xA7\xB3\xD6" "TF\xBF\xA8(0:)\xD3\xEB\xB0\xE5\xD4\xD8" "Flash(1:)\xC8\xCE\xD2\xE2\xC4\xBF\xC2\xBC", COL_TEXT_MAIN);
+                         "\xBF\xC9\xB5\xE3\xBB\xF7\xD7\xF3\xCF\xC2\xBD\xC7 [\xE4\xAF\xC0\xC0] \xB4\xF2\xBF\xAA\xCE\xC4\xBC\xFE\xB6\xD4\xBB\xB0\xBF\xF2\xB2\xE9\xD5\xD2\xCE\xC4\xBC\xFE", COL_TEXT_CYAN);
             ui_draw_text(12, ly->list_y + 24 + ly->row_h * 2, lcddev.width - 24, ly->fsize,
-                         "\xB5\xE3\xBB\xF7\xB6\xA5\xB2\xBF\xD7\xB4\xCC\xAC\xC0\xB8\xBF\xC9\xC7\xD0\xBB\xBB [\xC8\xAB\xB2\xBF/Flash/SD] \xBB\xF2\xB5\xE3 [\xD7\xD4\xBC\xEC]", COL_TEXT_OK);
+                         "\xBB\xF2\xB5\xE3\xBB\xF7\xB6\xA5\xB2\xBF\xD7\xB4\xCC\xAC\xC0\xB8\xC7\xD0\xBB\xBB\xB7\xD6\xC7\xF8 / \xB5\xE3 [\xD7\xD4\xBC\xEC] \xD4\xCB\xD0\xD0\xC4\xDA\xD6\xC3\xD3\xCE\xCF\xB7", COL_TEXT_OK);
         }
         else
         {
             lcd_show_string(12, ly->list_y + 24, lcddev.width - 24, ly->fsize, ly->fsize,
-                            "No .nes files found on SD (0:) or SPI Flash (1:)!", COL_TEXT_GOLD);
+                            "No .nes files found in current filter!", COL_TEXT_GOLD);
             lcd_show_string(12, ly->list_y + 24 + ly->row_h, lcddev.width - 24, ly->fsize, ly->fsize,
-                            "Supports any folder on 0: (SD) and 1: (W25Q128 Flash).", COL_TEXT_MAIN);
+                            "Tap [BROWSE] at bottom-left to browse SD / Flash folders!", COL_TEXT_CYAN);
             lcd_show_string(12, ly->list_y + 24 + ly->row_h * 2, lcddev.width - 24, ly->fsize, ly->fsize,
                             "Tap Status Bar to switch filter, or [DEMO] for self-test!", COL_TEXT_OK);
         }
@@ -667,52 +1367,15 @@ static void ui_draw_full_screen(const ui_layout_t *ly)
     ui_draw_footer_buttons(ly);
 }
 
-static void ui_show_popup(const ui_layout_t *ly, const char *msg_zh_gbk, const char *msg_en, uint16_t border_col)
-{
-    uint16_t bw = (lcddev.width >= 480) ? 320 : ((lcddev.width >= 320) ? 240 : 210);
-    uint16_t bh = 74;
-    uint16_t bx = (uint16_t)((lcddev.width - bw) / 2U);
-    uint16_t by = (uint16_t)((lcddev.height - bh) / 2U);
-
-    lcd_fill(bx, by, (uint16_t)(bx + bw - 1U), (uint16_t)(by + bh - 1U), COL_STATUS_BG);
-    lcd_draw_rectangle(bx, by, (uint16_t)(bx + bw - 1U), (uint16_t)(by + bh - 1U), border_col);
-    ui_draw_text((uint16_t)(bx + 12U), (uint16_t)(by + (bh - ly->fsize) / 2U),
-                 (uint16_t)(bw - 24U), ly->fsize,
-                 g_nes_font_avail ? msg_zh_gbk : msg_en, COL_TEXT_GOLD);
-}
-
-/* =========================================================================================
- * One-Click SD (0:) -> Onboard W25Q128 SPI Flash (1:/NES/) ROM Installer & Flash Deleter
- * ========================================================================================= */
 static void ui_handle_flash_transfer(const ui_layout_t *ly)
 {
-    FIL     *fsrc = NULL;
-    FIL     *fdst = NULL;
-    uint8_t *buf  = NULL;
-    char     dst_path[MAX_PATH_LEN];
-    char     prog_zh[64];
-    char     prog_en[64];
-    uint32_t copied = 0;
-    uint32_t total  = 0;
-    uint8_t  last_pct = 255U;
-    UINT     br = 0, bw = 0;
-    uint8_t  ok = 0;
+    char dst_path[MAX_PATH_LEN];
 
     if (s_rom_count == 0)
     {
         return;
     }
 
-    refresh_flash_free_space();
-    if (!g_nes_flash_mounted)
-    {
-        ui_show_popup(ly, "SPI Flash\xCE\xB4\xB9\xD2\xD4\xD8!", "SPI Flash Not Mounted!", RED);
-        delay_ms(1000);
-        ui_draw_full_screen(ly);
-        return;
-    }
-
-    /* Case A: Selected ROM is already on 1: SPI Flash -> Two-tap confirmed delete */
     if (s_rom_list[s_sel_idx].is_flash)
     {
         if (!s_del_confirm_armed)
@@ -730,69 +1393,11 @@ static void ui_handle_flash_transfer(const ui_layout_t *ly)
         return;
     }
 
-    /* Case B: Selected ROM is on 0: SD Card -> Copy to 1:/NES/<filename> */
-    if (g_nes_flash_free_kb < s_rom_list[s_sel_idx].size_kb + 16U)
+    if (ui_copy_file_to_spiflash(ly, s_rom_list[s_sel_idx].full_path,
+                                 s_rom_list[s_sel_idx].disp_name, s_rom_list[s_sel_idx].size_kb, dst_path))
     {
-        ui_show_popup(ly, "Flash\xBF\xD5\xBC\xE4\xB2\xBB\xD7\xE3!", "Not Enough SPI Flash Space!", RED);
-        delay_ms(1100);
-        ui_draw_full_screen(ly);
-        return;
-    }
-
-    f_mkdir("1:/NES");
-    snprintf(dst_path, sizeof(dst_path), "1:/NES/%s", s_rom_list[s_sel_idx].disp_name);
-
-    fsrc = (FIL *)    mymalloc(SRAMIN, sizeof(FIL));
-    fdst = (FIL *)    mymalloc(SRAMIN, sizeof(FIL));
-    buf  = (uint8_t *)mymalloc(SRAMEX, 4096U);
-
-    if (fsrc && fdst && buf && f_open(fsrc, s_rom_list[s_sel_idx].full_path, FA_READ) == FR_OK)
-    {
-        total = fsrc->obj.objsize;
-        if (f_open(fdst, dst_path, FA_WRITE | FA_CREATE_ALWAYS) == FR_OK)
-        {
-            ok = 1;
-            while (copied < total)
-            {
-                uint8_t pct = (total > 0) ? (uint8_t)((copied * 100UL) / total) : 100U;
-                if (pct != last_pct && (pct % 10U == 0U || copied == 0U))
-                {
-                    last_pct = pct;
-                    snprintf(prog_zh, sizeof(prog_zh), "\xD5\xFD\xD4\xDA\xBF\xBD\xC8\xEBSPI Flash... %u%%", (unsigned)pct);
-                    snprintf(prog_en, sizeof(prog_en), "Copying to SPI Flash... %u%%", (unsigned)pct);
-                    ui_show_popup(ly, prog_zh, prog_en, COL_TEXT_CYAN);
-                }
-
-                if (f_read(fsrc, buf, 4096U, &br) != FR_OK || br == 0U)
-                {
-                    ok = 0;
-                    break;
-                }
-                if (f_write(fdst, buf, br, &bw) != FR_OK || bw != br)
-                {
-                    ok = 0;
-                    break;
-                }
-                copied += bw;
-            }
-            f_close(fdst);
-            if (!ok)
-            {
-                f_unlink(dst_path);
-            }
-        }
-        f_close(fsrc);
-    }
-
-    myfree(SRAMEX, buf);
-    myfree(SRAMIN, fdst);
-    myfree(SRAMIN, fsrc);
-
-    nes_scan_all_roms();
-    if (ok)
-    {
-        /* Highlight the newly copied SPI Flash ROM entry */
         uint16_t i;
+        nes_scan_all_roms();
         for (i = 0; i < s_rom_count; i++)
         {
             if (strcmp(s_rom_list[i].full_path, dst_path) == 0)
@@ -801,29 +1406,8 @@ static void ui_handle_flash_transfer(const ui_layout_t *ly)
                 break;
             }
         }
-        ui_show_popup(ly, "\xD2\xD1\xB4\xE6\xC8\xEB 1:/NES !", "Saved to 1:/NES on SPI Flash!", COL_TEXT_OK);
     }
-    else
-    {
-        ui_show_popup(ly, "\xBF\xBD\xB1\xB4\xCA\xA7\xB0\xDC!", "Copy to SPI Flash Failed!", RED);
-    }
-    delay_ms(900);
     ui_draw_full_screen(ly);
-}
-
-static void ui_wait_touch_release(void)
-{
-    uint8_t guard = 0;
-    while (guard < 40U)
-    {
-        tp_dev.scan(0);
-        if ((tp_dev.sta & TP_PRES_DOWN) == 0)
-        {
-            break;
-        }
-        delay_ms(10);
-        guard++;
-    }
 }
 
 static void ui_cycle_volume(const ui_layout_t *ly)
@@ -847,51 +1431,17 @@ static void ui_select_rom_index(const ui_layout_t *ly, int16_t new_idx)
 
 static void ui_launch_selected_rom(const ui_layout_t *ly)
 {
-    nes_err_t err;
-
     s_del_confirm_armed = 0;
-    ui_wait_touch_release();
-
     if (s_rom_count == 0)
     {
+        ui_wait_touch_release();
         nes_run_builtin_self_test_rom();
         ui_wait_touch_release();
         ui_draw_full_screen(ly);
         return;
     }
 
-    if (s_rom_list[s_sel_idx].is_flash)
-    {
-        ui_show_popup(ly, "\xD5\xFD\xD4\xDA\xB4\xD3SPI Flash\xBC\xD3\xD4\xD8...", "Loading from SPI Flash (1:)...", COL_TEXT_CYAN);
-    }
-    else
-    {
-        ui_show_popup(ly, "\xD5\xFD\xD4\xDA\xB4\xD3SD\xBF\xA8\xBC\xD3\xD4\xD8...", "Loading from SD Card (0:)...", COL_TEXT_OK);
-    }
-
-    err = nes_emu_run_file(s_rom_list[s_sel_idx].full_path);
-    if (err != NES_OK)
-    {
-        if (err == NES_ERR_NOMEM)
-        {
-            ui_show_popup(ly, "\xC4\xDA\xB4\xE6\xB2\xBB\xD7\xE3!", "Out of Memory!", RED);
-        }
-        else if (err == NES_ERR_UNSUP_MAP)
-        {
-            ui_show_popup(ly, "\xD4\xDD\xB2\xBB\xD6\xA7\xB3\xD6\xB8\xC3 Mapper!", "Unsupported Mapper!", RED);
-        }
-        else
-        {
-            ui_show_popup(ly, "\xCE\xC4\xBC\xFE\xB6\xC1\xC8\xA1\xBB\xF2\xB8\xF1\xCA\xBD\xB4\xED\xCE\xF3!", "ROM File Read Error!", RED);
-        }
-        delay_ms(1200);
-    }
-
-    while (WK_UP == 1)
-    {
-        delay_ms(10);
-    }
-    ui_wait_touch_release();
+    ui_run_rom_by_path(ly, s_rom_list[s_sel_idx].full_path);
     ui_draw_full_screen(ly);
 }
 
@@ -943,8 +1493,13 @@ void nes_console_run(void)
         new_pad  = (uint8_t)(cur_pad & (uint8_t)(~last_pad));
         last_pad = cur_pad;
 
-        /* 2. Poll physical board buttons */
+        /* 2. Poll physical board buttons & TPAD */
         key = key_scan(0);
+        if (g_nes_tpad_avail && tpad_scan(0))
+        {
+            nes_scan_all_roms();
+            ui_draw_full_screen(&ly);
+        }
 
         if ((key == KEY2_PRES || (new_pad & NES_PAD_UP)) && s_rom_count > 0)
         {
@@ -964,9 +1519,15 @@ void nes_console_run(void)
             int16_t ni = (int16_t)(s_sel_idx + (int16_t)ly.rows_per_page);
             ui_select_rom_index(&ly, (ni >= (int16_t)s_rom_count) ? (int16_t)(s_rom_count - 1) : ni);
         }
+        else if (new_pad & NES_PAD_B)
+        {
+            /* Gamepad B opens the interactive folder-by-folder File Browser Dialog */
+            ui_open_file_dialog(&ly);
+            ui_draw_full_screen(&ly);
+            last_pad = 0xFFU;
+        }
         else if (new_pad & NES_PAD_SELECT)
         {
-            /* Gamepad/Keyboard SELECT cycles storage filter: ALL -> SPI FLASH (1:) -> SD (0:) */
             s_drive_filter = (uint8_t)((s_drive_filter + 1U) % 3U);
             nes_scan_all_roms();
             ui_draw_full_screen(&ly);
@@ -994,36 +1555,37 @@ void nes_console_run(void)
 
                 if (ty >= lcddev.height - ly.ftr_h)
                 {
-                    /* Footer 7-button toolbar: PREV | NEXT | VOL | TO-FLS/DEL | SCAN | DEMO | PLAY */
+                    /* Footer 7-button toolbar: BROWSE | PREV | NEXT | VOL | TO-FLS/DEL | DEMO | PLAY */
                     uint8_t btn_idx = (uint8_t)((tx * 7U) / lcddev.width);
-                    if (btn_idx != 3U && s_del_confirm_armed)
+                    if (btn_idx != 4U && s_del_confirm_armed)
                     {
                         s_del_confirm_armed = 0;
                         ui_draw_footer_buttons(&ly);
                     }
 
-                    if (btn_idx == 0 && s_rom_count > 0)        /* PREV PAGE */
+                    if (btn_idx == 0)                           /* FILE BROWSER DIALOG */
+                    {
+                        ui_open_file_dialog(&ly);
+                        ui_draw_full_screen(&ly);
+                        last_usb_class = usbx.hdevclass;
+                    }
+                    else if (btn_idx == 1 && s_rom_count > 0)   /* PREV PAGE */
                     {
                         int16_t ni = (int16_t)(s_sel_idx - (int16_t)ly.rows_per_page);
                         ui_select_rom_index(&ly, (ni < 0) ? 0 : ni);
                     }
-                    else if (btn_idx == 1 && s_rom_count > 0)   /* NEXT PAGE */
+                    else if (btn_idx == 2 && s_rom_count > 0)   /* NEXT PAGE */
                     {
                         int16_t ni = (int16_t)(s_sel_idx + (int16_t)ly.rows_per_page);
                         ui_select_rom_index(&ly, (ni >= (int16_t)s_rom_count) ? (int16_t)(s_rom_count - 1) : ni);
                     }
-                    else if (btn_idx == 2)                      /* VOLUME */
+                    else if (btn_idx == 3)                      /* VOLUME */
                     {
                         ui_cycle_volume(&ly);
                     }
-                    else if (btn_idx == 3)                      /* COPY SD -> SPI FLASH / DELETE FROM FLASH */
+                    else if (btn_idx == 4)                      /* COPY SD -> SPI FLASH / DELETE FROM FLASH */
                     {
                         ui_handle_flash_transfer(&ly);
-                    }
-                    else if (btn_idx == 4)                      /* RESCAN SD + SPI FLASH */
-                    {
-                        nes_scan_all_roms();
-                        ui_draw_full_screen(&ly);
                     }
                     else if (btn_idx == 5)                      /* BUILT-IN DEMO */
                     {
@@ -1041,14 +1603,13 @@ void nes_console_run(void)
                 }
                 else if (ty >= ly.hdr_h && ty < ly.list_y)
                 {
-                    /* Tap on Status Strip -> Cycle drive filter: ALL -> SPI FLASH (1:) -> SD (0:) */
+                    /* Tap on Status Strip -> Rescan & Cycle drive filter: ALL -> SPI FLASH (1:) -> SD (0:) */
                     s_drive_filter = (uint8_t)((s_drive_filter + 1U) % 3U);
                     nes_scan_all_roms();
                     ui_draw_full_screen(&ly);
                 }
                 else if (ty >= ly.list_y && s_rom_count > 0)
                 {
-                    /* Tap on a ROM row: first tap selects, tapping already-selected row launches! */
                     int16_t tapped = (int16_t)(s_top_idx + (int16_t)((ty - ly.list_y) / ly.row_h));
                     if (tapped >= 0 && tapped < (int16_t)s_rom_count)
                     {

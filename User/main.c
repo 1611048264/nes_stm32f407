@@ -155,6 +155,7 @@ int main(void)
     /* Start USB OTG_FS Host in HID Mode (for USB Gamepad & USB Keyboard) */
     {
         char info[80];
+        lcd_fill(0, 64, lcddev.width - 1, 108, BLACK);
         snprintf(info, sizeof(info), "LCD ID:0x%04X (%ux%u) Touch:%s",
                  lcddev.id, lcddev.width, lcddev.height,
                  (tp_dev.touchtype & 0x80U) ? "CTP Multi-Touch" : "RTP");
