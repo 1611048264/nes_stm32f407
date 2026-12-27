@@ -38,11 +38,11 @@
  * Module State & 1Hz Hardware FPS Counter (TIM3)
  * ========================================================================================= */
 static uint16_t         s_nes_xoff      = 0;    /* Horizontal crop inside 256px NES line */
-static uint16_t         s_scr_xoff      = 144;  /* X offset of game viewport on physical LCD */
+static uint16_t         s_scr_xoff      = 192;  /* X offset of game viewport on physical LCD */
 static uint16_t         s_nes_yoff      = 0;    /* Y offset of game viewport on physical LCD */
-static uint16_t         s_win_w         = 512;
+static uint16_t         s_win_w         = 448;
 static uint16_t         s_win_h         = 480;
-static uint8_t          s_scale_2x      = 1;
+static uint8_t          s_scale_mode    = 2;    /* 0: 1x, 1: 2x (512w), 2: 1.75x_H x 2x_V (448x480 uncropped) */
 static volatile uint8_t s_dma_tx_done   = 0;
 static volatile uint8_t s_dma_free_idx  = 0;
 static int16_t         *s_i2s_buf0      = NULL;
@@ -154,6 +154,7 @@ static uint8_t nes_tpad_fast_poll(void)
 #define VBTN_START      (1U << 10)
 #define VBTN_VOL        (1U << 11)
 #define VBTN_EXIT       (1U << 12)
+#define VBTN_DMODE      (1U << 13)
 
 /* Console grip theme RGB565 colors */
 #define VPAD_COL_GRIP_BG    0x10A3  /* Dark slate handheld shell */
@@ -191,6 +192,7 @@ typedef struct
     int16_t  dpad_hit_r;    /* Extended thumb tracking radius */
     vrect_t  rc_exit;
     vrect_t  rc_vol;
+    vrect_t  rc_dmode;
     vrect_t  rc_select;
     vrect_t  rc_start;
     vrect_t  rc_tb;
@@ -209,8 +211,21 @@ typedef struct
 
 static vpad_geom_t s_vp;
 static uint16_t    s_vpad_vis_mask = 0;
+static uint8_t     s_dpad_4way     = 0; /* 0: Strict anti-mispress 8-Way, 1: Pure locked 4-Way */
 static vpoint_t    s_cached_pts[5];
 static uint8_t     s_cached_npts   = 0;
+
+static void vpad_draw_text(uint16_t x, uint16_t y, uint16_t max_w, uint8_t fsize, const char *str, uint16_t fg)
+{
+    if (g_nes_font_avail)
+    {
+        text_show_string(x, y, max_w, fsize, (char *)str, fsize, 1, fg);
+    }
+    else
+    {
+        lcd_show_string(x, y, max_w, fsize, fsize, (char *)str, fg);
+    }
+}
 
 static uint8_t vrect_hit(const vrect_t *r, uint16_t x, uint16_t y, uint16_t pad)
 {
@@ -236,7 +251,51 @@ static void vpad_draw_box_btn(const vrect_t *r, const char *label, uint16_t bg, 
         lcd_draw_rectangle((uint16_t)(r->x0 + 1U), (uint16_t)(r->y0 + 1U),
                            (uint16_t)(r->x1 - 1U), (uint16_t)(r->y1 - 1U), bdr);
     }
-    lcd_show_string(tx, ty, bw, fsize, fsize, (char *)label, fg);
+    vpad_draw_text(tx, ty, bw, fsize, label, fg);
+}
+
+static void vpad_draw_dpad_corner_marks(void)
+{
+    /* Draw or erase subtle outer-corner diagonal pocket guides when 8-Way vs 4-Way changes */
+    uint16_t col = s_dpad_4way ? VPAD_COL_GRIP_BG : 0x4A69U;
+    int16_t  cx  = s_vp.dpad_cx;
+    int16_t  cy  = s_vp.dpad_cy;
+    int16_t  in  = (int16_t)(s_vp.dpad_arm + 12);
+    int16_t  out = (int16_t)(s_vp.dpad_arm + 26);
+
+    if (!s_vp.enabled || s_vp.left_w < 150U) return;
+
+    /* Top-Left corner pocket */
+    lcd_draw_line((uint16_t)(cx - out), (uint16_t)(cy - out), (uint16_t)(cx - in),  (uint16_t)(cy - out), col);
+    lcd_draw_line((uint16_t)(cx - out), (uint16_t)(cy - out), (uint16_t)(cx - out), (uint16_t)(cy - in),  col);
+    /* Top-Right corner pocket */
+    lcd_draw_line((uint16_t)(cx + in),  (uint16_t)(cy - out), (uint16_t)(cx + out), (uint16_t)(cy - out), col);
+    lcd_draw_line((uint16_t)(cx + out), (uint16_t)(cy - out), (uint16_t)(cx + out), (uint16_t)(cy - in),  col);
+    /* Bottom-Left corner pocket */
+    lcd_draw_line((uint16_t)(cx - out), (uint16_t)(cy + in),  (uint16_t)(cx - out), (uint16_t)(cy + out), col);
+    lcd_draw_line((uint16_t)(cx - out), (uint16_t)(cy + out), (uint16_t)(cx - in),  (uint16_t)(cy + out), col);
+    /* Bottom-Right corner pocket */
+    lcd_draw_line((uint16_t)(cx + out), (uint16_t)(cy + in),  (uint16_t)(cx + out), (uint16_t)(cy + out), col);
+    lcd_draw_line((uint16_t)(cx + in),  (uint16_t)(cy + out), (uint16_t)(cx + out), (uint16_t)(cy + out), col);
+}
+
+static void vpad_draw_dmode_btn(uint8_t active)
+{
+    const char *lbl;
+    if (!s_vp.enabled) return;
+    if (g_nes_font_avail && s_vp.fsize == 16U)
+    {
+        lbl = s_dpad_4way ? "\xCA\xAE\xD7\xD6:4\xCF\xF2" : "\xCA\xAE\xD7\xD6:8\xCF\xF2";
+    }
+    else
+    {
+        lbl = s_dpad_4way ? "DPAD:4W" : "DPAD:8W";
+    }
+    vpad_draw_box_btn(&s_vp.rc_dmode, lbl,
+                      active ? VPAD_COL_DPAD_ACT : (s_dpad_4way ? 0x2204U : VPAD_COL_BTN_IDLE),
+                      active ? WHITE : (s_dpad_4way ? 0x07E0U : VPAD_COL_BTN_BDR),
+                      active ? BLACK : (s_dpad_4way ? 0x07E0U : 0x07FFU),
+                      s_vp.fsize);
 }
 
 static void vpad_draw_vol_btn(uint8_t active)
@@ -295,7 +354,7 @@ static void vpad_draw_dpad_arm(uint16_t dir_bit, uint8_t active)
         rc.x1 = (uint16_t)(cx + l); rc.y1 = (uint16_t)(cy + a);
         sym = ">";
     }
-    vpad_draw_box_btn(&rc, sym, bg, bdr, fg, 16);
+    vpad_draw_box_btn(&rc, sym, bg, bdr, fg, (s_vp.dpad_arm >= 26) ? 24U : 16U);
 }
 
 static void vpad_draw_round_btn(const vrect_t *r, const char *label, uint16_t bg, uint16_t bdr, uint16_t fg, uint8_t fsize)
@@ -367,8 +426,12 @@ static void vpad_draw_single_control(uint16_t bit, uint8_t active)
         case VBTN_VOL:
             vpad_draw_vol_btn(active);
             break;
+        case VBTN_DMODE:
+            vpad_draw_dmode_btn(active);
+            break;
         case VBTN_EXIT:
-            vpad_draw_box_btn(&s_vp.rc_exit, (s_vp.left_w >= 100U) ? "EXIT" : "ESC",
+            vpad_draw_box_btn(&s_vp.rc_exit,
+                              (g_nes_font_avail && s_vp.fsize == 16U) ? "\xCD\xCB\xB3\xF6" : ((s_vp.left_w >= 100U) ? "EXIT" : "ESC"),
                               active ? RED : VPAD_COL_EXIT_IDLE,
                               active ? WHITE : 0xC986, WHITE, s_vp.fsize);
             break;
@@ -379,8 +442,8 @@ static void vpad_draw_single_control(uint16_t bit, uint8_t active)
 
 static void vpad_setup_and_draw(void)
 {
-    static const uint16_t all_bits[13] = {
-        VBTN_EXIT, VBTN_VOL, VBTN_UP, VBTN_DOWN, VBTN_LEFT, VBTN_RIGHT,
+    static const uint16_t all_bits[14] = {
+        VBTN_EXIT, VBTN_VOL, VBTN_DMODE, VBTN_UP, VBTN_DOWN, VBTN_LEFT, VBTN_RIGHT,
         VBTN_SELECT, VBTN_START, VBTN_TB, VBTN_TA, VBTN_B, VBTN_A, VBTN_AB
     };
     uint8_t i;
@@ -393,76 +456,79 @@ static void vpad_setup_and_draw(void)
     {
         /* =====================================================================
          * Primary Target: 800x480 Capacitive Screen (4.3" NT35510/ILI9806, 7" SSD1963)
-         * - Center Viewport: 512x480 (Full 256x240 @ 2x integer scale, x = 144..655)
-         * - Left Grip      : 144x480 (x = 0..143)
-         * - Right Grip     : 144x480 (x = 656..799)
+         * - Left Grip      : 192x480 (x = 0..191) -> Full-size 184x184 (21.5mm) Nintendo D-Pad!
+         * - Center Viewport: 448x480 (Full 256x240 uncropped @ 1.75x_H x 2x_V, x = 192..639)
+         * - Right Grip     : 160x480 (x = 640..799) -> Large 78px (9.1mm) round (A)/(B) buttons!
          * ===================================================================== */
-        s_scale_2x = 1;
-        s_win_w    = 512;
-        s_win_h    = 480;
-        s_nes_xoff = 0;
-        s_scr_xoff = (uint16_t)((lcddev.width - s_win_w) / 2U);   /* 144 */
-        s_nes_yoff = (uint16_t)((lcddev.height - s_win_h) / 2U);  /* 0   */
+        s_scale_mode = 2;
+        s_win_w      = 448;
+        s_win_h      = 480;
+        s_nes_xoff   = 0;
+        s_scr_xoff   = 192;
+        s_nes_yoff   = (uint16_t)((lcddev.height - s_win_h) / 2U);
 
         s_vp.enabled    = 1;
-        s_vp.left_w     = s_scr_xoff;
-        s_vp.right_x    = (uint16_t)(s_scr_xoff + s_win_w);       /* 656 */
+        s_vp.left_w     = s_scr_xoff;                              /* 192 */
+        s_vp.right_x    = (uint16_t)(s_scr_xoff + s_win_w);        /* 640 */
         s_vp.fsize      = 16;
 
-        /* Left Grip Controls */
-        s_vp.rc_exit    = (vrect_t){ 10, 12, (uint16_t)(s_vp.left_w - 11U), 50 };
-        s_vp.rc_vol     = (vrect_t){ 10, 60, (uint16_t)(s_vp.left_w - 11U), 98 };
+        /* Left Grip Top Utility Row (side-by-side EXIT + VOL) & 4W/8W Mode Switch */
+        s_vp.rc_exit    = (vrect_t){ 8,  10, 91,  48 };
+        s_vp.rc_vol     = (vrect_t){ 98, 10, 183, 48 };
+        s_vp.rc_dmode   = (vrect_t){ 8,  56, 183, 92 };
 
-        s_vp.dpad_cx    = (int16_t)(s_vp.left_w / 2U);            /* 72  */
-        s_vp.dpad_cy    = 316;
-        s_vp.dpad_arm   = 22;
-        s_vp.dpad_len   = 64;
-        s_vp.dpad_dead  = 15;
-        s_vp.dpad_hit_r = 96;   /* Generous thumb-slide radius */
+        /* Full-Size 184x184 px (21.5mm x 21.5mm) Cross D-Pad with 60px (7.0mm) wide arms */
+        s_vp.dpad_cx    = 96;
+        s_vp.dpad_cy    = 298;
+        s_vp.dpad_arm   = 30;
+        s_vp.dpad_len   = 92;
+        s_vp.dpad_dead  = 22;
+        s_vp.dpad_hit_r = 116;
 
-        /* Right Grip Controls */
+        /* Right Grip Controls (160px wide: x = 640..799) */
         {
             uint16_t rx = s_vp.right_x;
-            uint16_t rw = (uint16_t)(lcddev.width - rx);          /* 144 */
-            s_vp.rc_select = (vrect_t){ (uint16_t)(rx + 10U), 12, (uint16_t)(rx + rw - 11U), 50 };
-            s_vp.rc_start  = (vrect_t){ (uint16_t)(rx + 10U), 60, (uint16_t)(rx + rw - 11U), 98 };
+            uint16_t rw = (uint16_t)(lcddev.width - rx);           /* 160 */
+            s_vp.rc_select = (vrect_t){ (uint16_t)(rx + 10U),          10,  (uint16_t)(rx + rw - 11U),     48  };
+            s_vp.rc_start  = (vrect_t){ (uint16_t)(rx + 10U),          56,  (uint16_t)(rx + rw - 11U),     94  };
 
             /* Turbo B / Turbo A row */
-            s_vp.rc_tb     = (vrect_t){ (uint16_t)(rx + 8U),           140, (uint16_t)(rx + rw / 2U - 4U), 192 };
-            s_vp.rc_ta     = (vrect_t){ (uint16_t)(rx + rw / 2U + 4U), 140, (uint16_t)(rx + rw - 9U),      192 };
+            s_vp.rc_tb     = (vrect_t){ (uint16_t)(rx + 8U),           134, (uint16_t)(rx + rw / 2U - 4U), 188 };
+            s_vp.rc_ta     = (vrect_t){ (uint16_t)(rx + rw / 2U + 4U), 134, (uint16_t)(rx + rw - 9U),      188 };
 
-            /* Large 74x74 (8.7mm on 4.3" 5510) round arcade (A) & (B) buttons */
-            s_vp.rc_a      = (vrect_t){ (uint16_t)(rx + rw - 80U),     212, (uint16_t)(rx + rw - 7U),      285 };
-            s_vp.rc_b      = (vrect_t){ (uint16_t)(rx + 6U),           302, (uint16_t)(rx + 79U),          375 };
+            /* Large 78x78 (9.1mm on 4.3" 5510) round arcade (A) & (B) buttons */
+            s_vp.rc_a      = (vrect_t){ (uint16_t)(rx + rw - 86U),     208, (uint16_t)(rx + rw - 9U),      285 };
+            s_vp.rc_b      = (vrect_t){ (uint16_t)(rx + 8U),           302, (uint16_t)(rx + 85U),          379 };
 
             /* Dedicated [A+B] thumb combo bar */
-            s_vp.rc_ab     = (vrect_t){ (uint16_t)(rx + 10U),          402, (uint16_t)(rx + rw - 11U),     460 };
+            s_vp.rc_ab     = (vrect_t){ (uint16_t)(rx + 10U),          404, (uint16_t)(rx + rw - 11U),     464 };
         }
     }
     else if (lcddev.width >= 480U && lcddev.height >= 320U && lcddev.width > lcddev.height)
     {
         /* 480x320 Landscape (3.5" ST7796 + GT1151 CTP): 256x240 center + 112px side grips */
-        s_scale_2x = 0;
-        s_win_w    = 256;
-        s_win_h    = 240;
-        s_nes_xoff = 0;
-        s_scr_xoff = (uint16_t)((lcddev.width - s_win_w) / 2U);   /* 112 */
-        s_nes_yoff = (uint16_t)((lcddev.height - s_win_h) / 2U);  /* 40  */
+        s_scale_mode = 0;
+        s_win_w      = 256;
+        s_win_h      = 240;
+        s_nes_xoff   = 0;
+        s_scr_xoff   = (uint16_t)((lcddev.width - s_win_w) / 2U);
+        s_nes_yoff   = (uint16_t)((lcddev.height - s_win_h) / 2U);
 
         s_vp.enabled    = 1;
         s_vp.left_w     = s_scr_xoff;
-        s_vp.right_x    = (uint16_t)(s_scr_xoff + s_win_w);       /* 368 */
+        s_vp.right_x    = (uint16_t)(s_scr_xoff + s_win_w);
         s_vp.fsize      = 12;
 
-        s_vp.rc_exit    = (vrect_t){ 6, 8,  (uint16_t)(s_vp.left_w - 7U), 36 };
-        s_vp.rc_vol     = (vrect_t){ 6, 42, (uint16_t)(s_vp.left_w - 7U), 70 };
+        s_vp.rc_exit    = (vrect_t){ 4,  6,  52,  32 };
+        s_vp.rc_vol     = (vrect_t){ 56, 6,  107, 32 };
+        s_vp.rc_dmode   = (vrect_t){ 4,  38, 107, 64 };
 
         s_vp.dpad_cx    = (int16_t)(s_vp.left_w / 2U);
-        s_vp.dpad_cy    = 205;
-        s_vp.dpad_arm   = 16;
-        s_vp.dpad_len   = 48;
-        s_vp.dpad_dead  = 12;
-        s_vp.dpad_hit_r = 72;
+        s_vp.dpad_cy    = 200;
+        s_vp.dpad_arm   = 18;
+        s_vp.dpad_len   = 52;
+        s_vp.dpad_dead  = 14;
+        s_vp.dpad_hit_r = 74;
 
         {
             uint16_t rx = s_vp.right_x;
@@ -479,12 +545,12 @@ static void vpad_setup_and_draw(void)
     else
     {
         /* Compact 320x240 screen fallback */
-        s_scale_2x = 0;
-        s_win_w    = (lcddev.width >= 256U) ? 256U : 240U;
-        s_win_h    = 240U;
-        s_nes_xoff = (uint16_t)((256U - s_win_w) / 2U);
-        s_scr_xoff = (uint16_t)((lcddev.width - s_win_w) / 2U);
-        s_nes_yoff = (uint16_t)((lcddev.height - s_win_h) / 2U);
+        s_scale_mode = 0;
+        s_win_w      = (lcddev.width >= 256U) ? 256U : 240U;
+        s_win_h      = 240U;
+        s_nes_xoff   = (uint16_t)((256U - s_win_w) / 2U);
+        s_scr_xoff   = (uint16_t)((lcddev.width - s_win_w) / 2U);
+        s_nes_yoff   = (uint16_t)((lcddev.height - s_win_h) / 2U);
         s_vp.enabled = 0;
     }
 
@@ -500,22 +566,23 @@ static void vpad_setup_and_draw(void)
     lcd_draw_line((uint16_t)(s_vp.left_w - 1U), 0, (uint16_t)(s_vp.left_w - 1U), (uint16_t)(lcddev.height - 1U), VPAD_COL_DIVIDER);
     lcd_draw_line(s_vp.right_x, 0, s_vp.right_x, (uint16_t)(lcddev.height - 1U), VPAD_COL_DIVIDER);
 
-    /* Subtle Mapper & Touch badge above D-Pad on 800x480 */
-    if (s_vp.left_w >= 120U)
+    /* Subtle Mapper & Touch badge on 800x480 */
+    if (s_vp.left_w >= 150U)
     {
-        char badge[24];
-        snprintf(badge, sizeof(badge), "MAP:%03d %s", MapperNo, (tp_dev.touchtype & 0x80U) ? "5PT-CTP" : "TOUCH");
-        lcd_show_string(12, 114, (uint16_t)(s_vp.left_w - 16U), 12, 12, badge, 0x8430);
-        lcd_show_string((uint16_t)(s_vp.right_x + 14U), 114, 120, 12, 12, "MULTI-TOUCH PAD", 0x8430);
+        char badge[28];
+        snprintf(badge, sizeof(badge), "MAP:%03d  %s", MapperNo, (tp_dev.touchtype & 0x80U) ? "5PT MULTI-TOUCH" : "TOUCH");
+        lcd_show_string(14, 108, (uint16_t)(s_vp.left_w - 20U), 12, 12, badge, 0x8430);
+        lcd_show_string((uint16_t)(s_vp.right_x + 20U), 108, 128, 12, 12, "ARCADE ACTION PAD", 0x8430);
     }
 
-    /* Draw D-Pad center pivot hub */
+    /* Draw D-Pad center pivot hub & optional 8-Way outer diagonal corner guides */
     lcd_fill((uint16_t)(s_vp.dpad_cx - s_vp.dpad_arm), (uint16_t)(s_vp.dpad_cy - s_vp.dpad_arm),
              (uint16_t)(s_vp.dpad_cx + s_vp.dpad_arm), (uint16_t)(s_vp.dpad_cy + s_vp.dpad_arm), VPAD_COL_DPAD_IDLE);
     lcd_draw_circle((uint16_t)s_vp.dpad_cx, (uint16_t)s_vp.dpad_cy, (uint8_t)(s_vp.dpad_arm / 2), VPAD_COL_DPAD_BDR);
+    vpad_draw_dpad_corner_marks();
 
-    /* Draw all 13 virtual gamepad controls in initial idle state */
-    for (i = 0; i < 13U; i++)
+    /* Draw all 14 virtual gamepad controls in initial idle state */
+    for (i = 0; i < 14U; i++)
     {
         vpad_draw_single_control(all_bits[i], 0);
     }
@@ -678,18 +745,20 @@ static uint8_t nes_touch_fast_poll(vpoint_t *out_pts)
 
 static uint8_t vpad_poll_and_render(uint8_t *out_exit_req)
 {
-    static const uint16_t tracked_bits[13] = {
-        VBTN_EXIT, VBTN_VOL, VBTN_UP, VBTN_DOWN, VBTN_LEFT, VBTN_RIGHT,
+    static const uint16_t tracked_bits[14] = {
+        VBTN_EXIT, VBTN_VOL, VBTN_DMODE, VBTN_UP, VBTN_DOWN, VBTN_LEFT, VBTN_RIGHT,
         VBTN_SELECT, VBTN_START, VBTN_TB, VBTN_TA, VBTN_B, VBTN_A, VBTN_AB
     };
-    static uint8_t vol_prev_down  = 0;
-    static uint8_t exit_hold_cnt  = 0;
+    static uint8_t vol_prev_down   = 0;
+    static uint8_t dmode_prev_down = 0;
+    static uint8_t exit_hold_cnt   = 0;
     vpoint_t pts[5];
     uint8_t  npts;
     uint8_t  i;
     uint16_t vis_mask = 0;
     uint8_t  pad_bits = 0;
     uint16_t diff;
+    uint8_t  dmode_toggled = 0;
     uint8_t  turbo_on = (uint8_t)((g_nes_framecnt >> 1) & 1U); /* ~15Hz arcade auto-fire */
 
     if (!s_vp.enabled)
@@ -705,23 +774,62 @@ static uint8_t vpad_poll_and_render(uint8_t *out_exit_req)
         uint16_t ty = pts[i].y;
         int16_t  dx = (int16_t)tx - s_vp.dpad_cx;
         int16_t  dy = (int16_t)ty - s_vp.dpad_cy;
+        int16_t  adx = (dx >= 0) ? dx : (int16_t)(-dx);
+        int16_t  ady = (dy >= 0) ? dy : (int16_t)(-dy);
 
-        /* 1. Left Grip: EXIT, VOL, and 8-Way Sliding Cross D-Pad */
-        if (vrect_hit(&s_vp.rc_exit, tx, ty, 3U))
+        /* 1. Left Grip: EXIT, VOL, 4W/8W Mode Switch, and Large Anti-Mispress Cross D-Pad */
+        if (vrect_hit(&s_vp.rc_exit, tx, ty, 2U))
         {
             vis_mask |= VBTN_EXIT;
         }
-        else if (vrect_hit(&s_vp.rc_vol, tx, ty, 3U))
+        else if (vrect_hit(&s_vp.rc_vol, tx, ty, 2U))
         {
             vis_mask |= VBTN_VOL;
         }
-        else if (dx >= -s_vp.dpad_hit_r && dx <= s_vp.dpad_hit_r &&
-                 dy >= -s_vp.dpad_hit_r && dy <= s_vp.dpad_hit_r)
+        else if (vrect_hit(&s_vp.rc_dmode, tx, ty, 2U))
         {
-            if (dx < -s_vp.dpad_dead) { pad_bits |= NES_PAD_LEFT;  vis_mask |= VBTN_LEFT;  }
-            if (dx >  s_vp.dpad_dead) { pad_bits |= NES_PAD_RIGHT; vis_mask |= VBTN_RIGHT; }
-            if (dy < -s_vp.dpad_dead) { pad_bits |= NES_PAD_UP;    vis_mask |= VBTN_UP;    }
-            if (dy >  s_vp.dpad_dead) { pad_bits |= NES_PAD_DOWN;  vis_mask |= VBTN_DOWN;  }
+            vis_mask |= VBTN_DMODE;
+        }
+        else if (tx < (uint16_t)(s_vp.left_w + 24U) &&
+                 adx <= s_vp.dpad_hit_r && ady <= s_vp.dpad_hit_r)
+        {
+            int16_t major = (adx >= ady) ? adx : ady;
+            int16_t minor = (adx >= ady) ? ady : adx;
+
+            if (major >= s_vp.dpad_dead)
+            {
+                /*
+                 * Anti-Diagonal Mispress Sectoring:
+                 * - In 4-Way mode (s_dpad_4way == 1): 100% dominant single axis (0% diagonal).
+                 * - In 8-Way mode (s_dpad_4way == 0):
+                 *     * Any touch within the cross arm width corridor (minor <= dpad_arm + 4 = 34px)
+                 *       is GUARANTEED pure single cardinal direction!
+                 *     * Diagonals ONLY trigger when deliberately pushed into the outer corner pocket
+                 *       ((adx + ady) >= dpad_len AND within strict 45+-8 deg wedge: 4*minor >= 3*major).
+                 */
+                uint8_t allow_diag = (!s_dpad_4way &&
+                                      minor > (int16_t)(s_vp.dpad_arm + 4) &&
+                                      (adx + ady) >= s_vp.dpad_len &&
+                                      (int32_t)minor * 4 >= (int32_t)major * 3) ? 1U : 0U;
+
+                if (allow_diag)
+                {
+                    if (dx < 0) { pad_bits |= NES_PAD_LEFT;  vis_mask |= VBTN_LEFT;  }
+                    else        { pad_bits |= NES_PAD_RIGHT; vis_mask |= VBTN_RIGHT; }
+                    if (dy < 0) { pad_bits |= NES_PAD_UP;    vis_mask |= VBTN_UP;    }
+                    else        { pad_bits |= NES_PAD_DOWN;  vis_mask |= VBTN_DOWN;  }
+                }
+                else if (adx >= ady)
+                {
+                    if (dx < 0) { pad_bits |= NES_PAD_LEFT;  vis_mask |= VBTN_LEFT;  }
+                    else        { pad_bits |= NES_PAD_RIGHT; vis_mask |= VBTN_RIGHT; }
+                }
+                else
+                {
+                    if (dy < 0) { pad_bits |= NES_PAD_UP;    vis_mask |= VBTN_UP;    }
+                    else        { pad_bits |= NES_PAD_DOWN;  vis_mask |= VBTN_DOWN;  }
+                }
+            }
         }
 
         /* 2. Right Grip: SELECT, START, TB, TA, B, A (with thumb-bridge overlap), and A+B */
@@ -782,6 +890,14 @@ static uint8_t vpad_poll_and_render(uint8_t *out_exit_req)
     }
     vol_prev_down = (vis_mask & VBTN_VOL) ? 1U : 0U;
 
+    /* Handle 4-Way / 8-Way D-Pad Mode toggle rising edge */
+    if ((vis_mask & VBTN_DMODE) && !dmode_prev_down)
+    {
+        s_dpad_4way   = (uint8_t)(!s_dpad_4way);
+        dmode_toggled = 1U;
+    }
+    dmode_prev_down = (vis_mask & VBTN_DMODE) ? 1U : 0U;
+
     /* Handle EXIT button (2-frame ~33ms debounce) */
     if (vis_mask & VBTN_EXIT)
     {
@@ -799,13 +915,17 @@ static uint8_t vpad_poll_and_render(uint8_t *out_exit_req)
 
     /* Delta-only tactile button highlight redraw (<50us only when a button state flips!) */
     diff = (uint16_t)(vis_mask ^ s_vpad_vis_mask);
-    if (diff != 0U)
+    if (diff != 0U || dmode_toggled)
     {
         lcd_set_window(0, 0, lcddev.width, lcddev.height);
-        for (i = 0; i < 13U; i++)
+        if (dmode_toggled)
+        {
+            vpad_draw_dpad_corner_marks();
+        }
+        for (i = 0; i < 14U; i++)
         {
             uint16_t bit = tracked_bits[i];
-            if (diff & bit)
+            if ((diff & bit) || (dmode_toggled && bit == VBTN_DMODE))
             {
                 vpad_draw_single_control(bit, (vis_mask & bit) ? 1U : 0U);
             }
@@ -884,7 +1004,34 @@ void nes_port_draw_scanline(uint16_t line, const uint8_t *indexed_pixels_256, co
     uint16_t ex = (uint16_t)(256U - s_nes_xoff);
     (void)line;
 
-    if (s_scale_2x)
+    if (s_scale_mode == 2U)
+    {
+        /* 448x480 Uncropped Mode (256 -> 448 horizontal @ 14/8 = 1.75x, 240 -> 480 vertical @ 2x) */
+        uint8_t row;
+        for (x = 0; x < 256U; x += 4)
+        {
+            s_rgb_line[x + 0] = palette_rgb565[indexed_pixels_256[x + 0]];
+            s_rgb_line[x + 1] = palette_rgb565[indexed_pixels_256[x + 1]];
+            s_rgb_line[x + 2] = palette_rgb565[indexed_pixels_256[x + 2]];
+            s_rgb_line[x + 3] = palette_rgb565[indexed_pixels_256[x + 3]];
+        }
+        for (row = 0; row < 2U; row++)
+        {
+            for (x = 0; x < 256U; x += 8)
+            {
+                uint16_t c;
+                c = s_rgb_line[x + 0]; *lcd_ram = c; *lcd_ram = c;
+                c = s_rgb_line[x + 1]; *lcd_ram = c; *lcd_ram = c;
+                c = s_rgb_line[x + 2]; *lcd_ram = c; *lcd_ram = c;
+                c = s_rgb_line[x + 3]; *lcd_ram = c;
+                c = s_rgb_line[x + 4]; *lcd_ram = c; *lcd_ram = c;
+                c = s_rgb_line[x + 5]; *lcd_ram = c; *lcd_ram = c;
+                c = s_rgb_line[x + 6]; *lcd_ram = c; *lcd_ram = c;
+                c = s_rgb_line[x + 7]; *lcd_ram = c;
+            }
+        }
+    }
+    else if (s_scale_mode == 1U)
     {
         /* Pre-resolve RGB565 scanline once in internal SRAM, then burst 2x2 to NT35510 FSMC */
         for (x = sx; x < ex; x += 4)
