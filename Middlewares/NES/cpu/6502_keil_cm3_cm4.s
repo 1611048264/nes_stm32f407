@@ -2325,6 +2325,7 @@ cpu_data        ;43*4
 	DCD void	;$A000
 	DCD void	;$C000
 	DCD void	;$E000
+	EXPORT  CPU_RAM
 CPU_RAM   ;memmap_tbl		存储器映象
 	DCD NES_RAM		;$0000   0000-7fff	 keep $400 byte aligned for 6502 stack shit
 	DCD NES_RAM		;$2000    should应该	  保持1024字节对齐

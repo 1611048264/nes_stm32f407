@@ -35,6 +35,7 @@
 #include "./TEXT/text.h"
 #include "usb_app.h"
 #include "nes_console_ui.h"
+#include "nes_cheat.h"
 
 /* =========================================================================================
  * Module State & 1Hz Hardware FPS Counter (TIM3)
@@ -182,23 +183,24 @@ static uint8_t nes_tpad_fast_poll(void)
  * Capacitive Multi-Touch Virtual Gamepad (800x480 Primary + 480x320 / 320x240 Adaptive)
  * ========================================================================================= */
 
-/* Virtual button visual state bitmask */
-#define VBTN_UP         (1U << 0)
-#define VBTN_DOWN       (1U << 1)
-#define VBTN_LEFT       (1U << 2)
-#define VBTN_RIGHT      (1U << 3)
-#define VBTN_A          (1U << 4)
-#define VBTN_B          (1U << 5)
-#define VBTN_TA         (1U << 6)
-#define VBTN_TB         (1U << 7)
-#define VBTN_AB         (1U << 8)
-#define VBTN_SELECT     (1U << 9)
-#define VBTN_START      (1U << 10)
-#define VBTN_VOL        (1U << 11)
-#define VBTN_EXIT       (1U << 12)
-#define VBTN_DMODE      (1U << 13)
-#define VBTN_SCALE      (1U << 14)
-#define VBTN_SPEED      (1U << 15)
+/* Virtual button visual state bitmask (32-bit) */
+#define VBTN_UP         (1UL << 0)
+#define VBTN_DOWN       (1UL << 1)
+#define VBTN_LEFT       (1UL << 2)
+#define VBTN_RIGHT      (1UL << 3)
+#define VBTN_A          (1UL << 4)
+#define VBTN_B          (1UL << 5)
+#define VBTN_TA         (1UL << 6)
+#define VBTN_TB         (1UL << 7)
+#define VBTN_AB         (1UL << 8)
+#define VBTN_SELECT     (1UL << 9)
+#define VBTN_START      (1UL << 10)
+#define VBTN_VOL        (1UL << 11)
+#define VBTN_EXIT       (1UL << 12)
+#define VBTN_DMODE      (1UL << 13)
+#define VBTN_SCALE      (1UL << 14)
+#define VBTN_SPEED      (1UL << 15)
+#define VBTN_CHEAT      (1UL << 16)
 
 /* Eye-comfort low-glare matte console grip theme (RGB565) */
 #define VPAD_COL_GRIP_BG    0x1082  /* Warm low-glare dark charcoal deck */
@@ -242,6 +244,7 @@ typedef struct
     vrect_t  rc_speed;
     vrect_t  rc_scale;
     vrect_t  rc_dmode;
+    vrect_t  rc_cheat;
     vrect_t  rc_select;
     vrect_t  rc_start;
     vrect_t  rc_tb;
@@ -251,6 +254,7 @@ typedef struct
     vrect_t  rc_ab;
     uint8_t  has_speed_btn;
     uint8_t  has_scale_btn;
+    uint8_t  has_cheat_btn;
     uint8_t  fsize;
 } vpad_geom_t;
 
@@ -261,7 +265,7 @@ typedef struct
 } vpoint_t;
 
 static vpad_geom_t s_vp;
-static uint16_t    s_vpad_vis_mask = 0;
+static uint32_t    s_vpad_vis_mask = 0;
 static uint8_t     s_dpad_4way     = 0; /* 0: Strict anti-mispress 8-Way, 1: Pure locked 4-Way */
 static vpoint_t    s_cached_pts[5];
 static uint8_t     s_cached_npts   = 0;
@@ -330,6 +334,50 @@ static void vpad_draw_dpad_corner_marks(void)
     lcd_draw_line((uint16_t)(cx + in),  (uint16_t)(cy + out), (uint16_t)(cx + out), (uint16_t)(cy + out), col);
 }
 
+static void vpad_draw_cheat_btn(uint8_t active)
+{
+    char     cstr[20];
+    uint16_t bw;
+    uint8_t  acnt;
+
+    if (!s_vp.enabled || !s_vp.has_cheat_btn) return;
+    bw   = (uint16_t)(s_vp.rc_cheat.x1 - s_vp.rc_cheat.x0 + 1U);
+    acnt = nes_cheat_active_count();
+
+    if (g_nes_font_avail && s_vp.fsize == 16U && bw >= 52U)
+    {
+        if (acnt > 0U && bw >= 76U)
+        {
+            snprintf(cstr, sizeof(cstr), "\xBD\xF0\xCA\xD6\xD6\xB8:%u", (unsigned)acnt);
+        }
+        else if (acnt > 0U)
+        {
+            strcpy(cstr, "\xBD\xF0\xCA\xD6\xD6\xB8*");
+        }
+        else
+        {
+            strcpy(cstr, "\xBD\xF0\xCA\xD6\xD6\xB8");
+        }
+    }
+    else
+    {
+        if (acnt > 0U)
+        {
+            snprintf(cstr, sizeof(cstr), "CHT:%u", (unsigned)acnt);
+        }
+        else
+        {
+            strcpy(cstr, (bw >= 46U && s_vp.fsize == 16U) ? "CHEAT" : "CHT");
+        }
+    }
+
+    vpad_draw_box_btn(&s_vp.rc_cheat, cstr,
+                      active ? VPAD_COL_DPAD_ACT : ((acnt > 0U) ? 0x0A24U : 0x20E5U),
+                      active ? WHITE : ((acnt > 0U) ? 0x07E0U : 0x62B0U),
+                      active ? BLACK : ((acnt > 0U) ? 0x7FFAU : 0xDF7FU),
+                      s_vp.fsize);
+}
+
 static void vpad_draw_speed_btn(uint8_t active)
 {
     char     sstr[20];
@@ -342,6 +390,10 @@ static void vpad_draw_speed_btn(uint8_t active)
     if (g_nes_font_avail && s_vp.fsize == 16U && bw >= 86U)
     {
         snprintf(sstr, sizeof(sstr), "\xCB\xD9\xB6\xC8%s", nes_speed_label_short(g_nes_speed_idx));
+    }
+    else if (g_nes_font_avail && s_vp.fsize == 16U && bw >= 62U)
+    {
+        snprintf(sstr, sizeof(sstr), "\xCB\xD9%s", nes_speed_label_short(g_nes_speed_idx));
     }
     else if (bw >= ((s_vp.fsize == 16U) ? 74U : 56U))
     {
@@ -454,7 +506,7 @@ static void vpad_draw_vol_btn(uint8_t active)
                       active ? BLACK : 0xFFE0, s_vp.fsize);
 }
 
-static void vpad_draw_dpad_arm(uint16_t dir_bit, uint8_t active)
+static void vpad_draw_dpad_arm(uint32_t dir_bit, uint8_t active)
 {
     uint16_t bg  = active ? VPAD_COL_DPAD_ACT : VPAD_COL_DPAD_IDLE;
     uint16_t bdr = active ? VPAD_COL_TEXT_SOFT : VPAD_COL_DPAD_BDR;
@@ -512,7 +564,7 @@ static void vpad_draw_round_btn(const vrect_t *r, const char *label, uint16_t bg
                     (uint16_t)(tw + 4U), fsize, fsize, (char *)label, fg);
 }
 
-static void vpad_draw_single_control(uint16_t bit, uint8_t active)
+static void vpad_draw_single_control(uint32_t bit, uint8_t active)
 {
     if (!s_vp.enabled) return;
 
@@ -572,6 +624,9 @@ static void vpad_draw_single_control(uint16_t bit, uint8_t active)
             break;
         case VBTN_DMODE:
             vpad_draw_dmode_btn(active);
+            break;
+        case VBTN_CHEAT:
+            vpad_draw_cheat_btn(active);
             break;
         case VBTN_EXIT:
             vpad_draw_box_btn(&s_vp.rc_exit,
@@ -688,8 +743,9 @@ static void vpad_apply_integer_viewport(void)
 
 static void vpad_setup_and_draw(void)
 {
-    static const uint16_t all_bits[16] = {
-        VBTN_EXIT, VBTN_VOL, VBTN_SPEED, VBTN_SCALE, VBTN_DMODE, VBTN_UP, VBTN_DOWN, VBTN_LEFT, VBTN_RIGHT,
+    static const uint32_t all_bits[17] = {
+        VBTN_EXIT, VBTN_VOL, VBTN_SPEED, VBTN_SCALE, VBTN_DMODE, VBTN_CHEAT,
+        VBTN_UP, VBTN_DOWN, VBTN_LEFT, VBTN_RIGHT,
         VBTN_SELECT, VBTN_START, VBTN_TB, VBTN_TA, VBTN_B, VBTN_A, VBTN_AB
     };
     uint8_t i;
@@ -706,24 +762,26 @@ static void vpad_setup_and_draw(void)
          *                    * 2x2 Integer (Default: 480x480, 1 NES px = 2x2 physical px)
          *                    * 1x1 Integer (Live Toggle: 256x240 uncropped, 1 NES px = 1x1 px)
          * - Controller Deck: 480x300 (y = 500..799, GameBoy-style matte dark deck with
-         *                    5-button top tuning bar [退出 | VOL | 速度 | 画面2倍/1倍 | 十字8向/4向],
+         *                    6-button top bar [退出 | VOL | 速 | 画面2倍/1倍 | 十字8向/4向 | 金手指],
          *                    188x188 / 22mm D-Pad, bottom [SELECT] [START], & 82px round B/A!)
          * ===================================================================== */
         s_vp.enabled       = 1;
         s_vp.portrait_deck = 1;
         s_vp.has_speed_btn = 1;
         s_vp.has_scale_btn = 1;
+        s_vp.has_cheat_btn = 1;
         s_vp.deck_y        = 500;
         s_vp.left_w        = 240;
         s_vp.right_x       = 240;
         s_vp.fsize         = 16;
 
-        /* Top Tuning Bar of Bottom Deck (y = 506..541): 5 wide buttons across 480px */
-        s_vp.rc_exit       = (vrect_t){   5, 506,  75, 541 };
-        s_vp.rc_vol        = (vrect_t){  81, 506, 160, 541 };
-        s_vp.rc_speed      = (vrect_t){ 166, 506, 271, 541 };
-        s_vp.rc_scale      = (vrect_t){ 277, 506, 370, 541 };
-        s_vp.rc_dmode      = (vrect_t){ 376, 506, 474, 541 };
+        /* Top Tuning Bar of Bottom Deck (y = 506..541): 6 buttons across 480px */
+        s_vp.rc_exit       = (vrect_t){   4, 506,  67, 541 };
+        s_vp.rc_vol        = (vrect_t){  72, 506, 137, 541 };
+        s_vp.rc_speed      = (vrect_t){ 142, 506, 217, 541 };
+        s_vp.rc_scale      = (vrect_t){ 222, 506, 295, 541 };
+        s_vp.rc_dmode      = (vrect_t){ 300, 506, 377, 541 };
+        s_vp.rc_cheat      = (vrect_t){ 382, 506, 475, 541 };
 
         /* Giant 188x188 px (22.0mm x 22.0mm, 62px wide arms) Anti-Mispress Cross D-Pad */
         s_vp.dpad_cx       = 112;
@@ -755,6 +813,7 @@ static void vpad_setup_and_draw(void)
         s_vp.enabled       = 1;
         s_vp.has_speed_btn = 1;
         s_vp.has_scale_btn = 1;
+        s_vp.has_cheat_btn = 1;
         s_vp.left_w        = 160;
         s_vp.right_x       = 640;
         s_vp.fsize         = 16;
@@ -763,7 +822,8 @@ static void vpad_setup_and_draw(void)
         s_vp.rc_vol        = (vrect_t){ 82,  8, 153,  42 };
         s_vp.rc_scale      = (vrect_t){  6, 48,  76,  82 };
         s_vp.rc_dmode      = (vrect_t){ 82, 48, 153,  82 };
-        s_vp.rc_speed      = (vrect_t){  6, 88, 153, 122 };
+        s_vp.rc_speed      = (vrect_t){  6, 88,  76, 122 };
+        s_vp.rc_cheat      = (vrect_t){ 82, 88, 153, 122 };
 
         s_vp.dpad_cx       = 80;
         s_vp.dpad_cy       = 306;
@@ -804,6 +864,7 @@ static void vpad_setup_and_draw(void)
 
         s_vp.enabled       = 1;
         s_vp.has_speed_btn = 1;
+        s_vp.has_cheat_btn = 1;
         s_vp.left_w        = s_scr_xoff;
         s_vp.right_x       = (uint16_t)(s_scr_xoff + s_win_w);
         s_vp.fsize         = 12;
@@ -811,7 +872,8 @@ static void vpad_setup_and_draw(void)
         s_vp.rc_exit    = (vrect_t){ 4,  6,  52,  32 };
         s_vp.rc_vol     = (vrect_t){ 56, 6,  107, 32 };
         s_vp.rc_dmode   = (vrect_t){ 4,  36, 107, 60 };
-        s_vp.rc_speed   = (vrect_t){ 4,  64, 107, 88 };
+        s_vp.rc_speed   = (vrect_t){ 4,  64,  53, 88 };
+        s_vp.rc_cheat   = (vrect_t){ 57, 64, 107, 88 };
 
         s_vp.dpad_cx    = (int16_t)(s_vp.left_w / 2U);
         s_vp.dpad_cy    = 204;
@@ -884,8 +946,8 @@ static void vpad_setup_and_draw(void)
     lcd_draw_circle((uint16_t)s_vp.dpad_cx, (uint16_t)s_vp.dpad_cy, (uint8_t)(s_vp.dpad_arm / 2), VPAD_COL_DPAD_BDR);
     vpad_draw_dpad_corner_marks();
 
-    /* Draw all 16 virtual gamepad controls in initial idle state */
-    for (i = 0; i < 16U; i++)
+    /* Draw all 17 virtual gamepad controls in initial idle state */
+    for (i = 0; i < 17U; i++)
     {
         vpad_draw_single_control(all_bits[i], 0);
     }
@@ -1050,21 +1112,23 @@ static uint8_t nes_touch_fast_poll(vpoint_t *out_pts)
 
 static uint8_t vpad_poll_and_render(uint8_t *out_exit_req)
 {
-    static const uint16_t tracked_bits[16] = {
-        VBTN_EXIT, VBTN_VOL, VBTN_SPEED, VBTN_SCALE, VBTN_DMODE, VBTN_UP, VBTN_DOWN, VBTN_LEFT, VBTN_RIGHT,
+    static const uint32_t tracked_bits[17] = {
+        VBTN_EXIT, VBTN_VOL, VBTN_SPEED, VBTN_SCALE, VBTN_DMODE, VBTN_CHEAT,
+        VBTN_UP, VBTN_DOWN, VBTN_LEFT, VBTN_RIGHT,
         VBTN_SELECT, VBTN_START, VBTN_TB, VBTN_TA, VBTN_B, VBTN_A, VBTN_AB
     };
     static uint8_t vol_prev_down   = 0;
     static uint8_t speed_prev_down = 0;
     static uint8_t scale_prev_down = 0;
     static uint8_t dmode_prev_down = 0;
+    static uint8_t cheat_prev_down = 0;
     static uint8_t exit_hold_cnt   = 0;
     vpoint_t pts[5];
     uint8_t  npts;
     uint8_t  i;
-    uint16_t vis_mask = 0;
+    uint32_t vis_mask = 0;
     uint8_t  pad_bits = 0;
-    uint16_t diff;
+    uint32_t diff;
     uint8_t  speed_toggled = 0;
     uint8_t  scale_toggled = 0;
     uint8_t  dmode_toggled = 0;
@@ -1115,6 +1179,11 @@ static uint8_t vpad_poll_and_render(uint8_t *out_exit_req)
         if (vrect_hit(&s_vp.rc_dmode, tx, ty, 2U))
         {
             vis_mask |= VBTN_DMODE;
+            continue;
+        }
+        if (s_vp.has_cheat_btn && vrect_hit(&s_vp.rc_cheat, tx, ty, 2U))
+        {
+            vis_mask |= VBTN_CHEAT;
             continue;
         }
         if (vrect_hit(&s_vp.rc_select, tx, ty, 2U))
@@ -1235,6 +1304,27 @@ static uint8_t vpad_poll_and_render(uint8_t *out_exit_req)
     }
     dmode_prev_down = (vis_mask & VBTN_DMODE) ? 1U : 0U;
 
+    /* Handle In-Game 6502 Memory Value Scanner & VirtuaNES Cheat Modal rising edge */
+    if ((vis_mask & VBTN_CHEAT) && !cheat_prev_down)
+    {
+        cheat_prev_down = 1U;
+#if NES_ENABLE_SOUND
+        __disable_irq();
+        s_fifo_cnt = 0U;
+        s_fifo_rd  = s_fifo_wr;
+        __enable_irq();
+        s_stage_fill = 0U;
+#endif
+        nes_cheat_open_dialog();
+        s_cached_npts   = 0U;
+        s_vpad_vis_mask = 0U;
+        cheat_prev_down = 0U;
+        vpad_setup_and_draw();
+        s_last_framecnt = g_nes_framecnt;
+        return 0U;
+    }
+    cheat_prev_down = (vis_mask & VBTN_CHEAT) ? 1U : 0U;
+
     /* Handle EXIT button (2-frame ~33ms debounce) */
     if (vis_mask & VBTN_EXIT)
     {
@@ -1251,7 +1341,7 @@ static uint8_t vpad_poll_and_render(uint8_t *out_exit_req)
     }
 
     /* Delta-only tactile button highlight redraw (<50us only when a button state flips!) */
-    diff = (uint16_t)(vis_mask ^ s_vpad_vis_mask);
+    diff = (uint32_t)(vis_mask ^ s_vpad_vis_mask);
     if (diff != 0U || speed_toggled || scale_toggled || dmode_toggled)
     {
         lcd_set_window(0, 0, lcddev.width, lcddev.height);
@@ -1267,9 +1357,9 @@ static uint8_t vpad_poll_and_render(uint8_t *out_exit_req)
         {
             vpad_draw_dpad_corner_marks();
         }
-        for (i = 0; i < 16U; i++)
+        for (i = 0; i < 17U; i++)
         {
-            uint16_t bit = tracked_bits[i];
+            uint32_t bit = tracked_bits[i];
             if ((diff & bit) ||
                 (speed_toggled && bit == VBTN_SPEED) ||
                 (scale_toggled && bit == VBTN_SCALE) ||
@@ -1330,6 +1420,7 @@ int nes_port_video_init(uint16_t nes_width, uint16_t nes_height)
     (void)nes_width;
     (void)nes_height;
 
+    nes_cheat_on_rom_start();
     vpad_setup_and_draw();
     nes_apply_lcd_window();
     nes_fps_timer_start();
@@ -1425,6 +1516,7 @@ void nes_port_video_end_frame(void)
 void nes_port_video_deinit(void)
 {
     nes_fps_timer_stop();
+    nes_cheat_on_rom_stop();
     lcd_set_window(0, 0, lcddev.width, lcddev.height);
 }
 
@@ -1695,6 +1787,9 @@ void nes_port_input_poll(uint8_t *pad1, uint8_t *pad2, uint8_t *exit_req)
     }
 
     *exit_req = 0;
+
+    /* 6. Apply Active Per-Frame 6502 Memory Locks (VirtuaNES / Scanner Cheats) */
+    nes_cheat_apply_frame();
 }
 
 /* =========================================================================================

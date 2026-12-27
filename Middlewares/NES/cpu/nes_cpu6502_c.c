@@ -251,6 +251,16 @@ uint8_t K6502_Read(uint16_t wAddr)
     return cpu_read(wAddr);
 }
 
+/* Return pointer to currently mapped PRG-ROM byte at $8000-$FFFF (used by ROM cheat patcher) */
+uint8_t *nes_cpu6502_c_rom_ptr(uint16_t wAddr)
+{
+    if (wAddr < 0x8000U || s_cpu.bank_ptr[wAddr >> 13] == NULL)
+    {
+        return NULL;
+    }
+    return (uint8_t *)(uintptr_t)&s_cpu.bank_ptr[wAddr >> 13][wAddr & 0x1FFFU];
+}
+
 /* =========================================================================================
  * Stack, Flag & Addressing Mode Primitives
  * ========================================================================================= */

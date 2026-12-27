@@ -404,6 +404,11 @@
               <FilePath>..\..\User\nes_console_ui.c</FilePath>
             </File>
             <File>
+              <FileName>nes_cheat.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\User\nes_cheat.c</FilePath>
+            </File>
+            <File>
               <FileName>nes_port_stm32f407.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\..\User\nes_port_stm32f407.c</FilePath>
